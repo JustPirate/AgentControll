@@ -462,3 +462,182 @@ async fn test_ws_invalid_token_header_rejected() {
     let connect_res = connect_async(req).await;
     assert!(connect_res.is_err());
 }
+
+#[tokio::test]
+async fn test_ws_conversation_rbac_and_endpoints() {
+    use std::ffi::OsString;
+    use std::sync::{Mutex, MutexGuard};
+
+    static ENV_LOCK: Mutex<()> = Mutex::new(());
+    struct EnvGuard {
+        _lock: MutexGuard<'static, ()>,
+        _tmp: tempfile::TempDir,
+        old_home: Option<OsString>,
+        old_xdg: Option<OsString>,
+    }
+    impl Drop for EnvGuard {
+        fn drop(&mut self) {
+            match &self.old_home {
+                Some(v) => std::env::set_var("HOME", v),
+                None => std::env::remove_var("HOME"),
+            }
+            match &self.old_xdg {
+                Some(v) => std::env::set_var("XDG_CONFIG_HOME", v),
+                None => std::env::remove_var("XDG_CONFIG_HOME"),
+            }
+        }
+    }
+
+    let lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let tmp = tempdir().unwrap();
+    let home = tmp.path().join("home");
+    let xdg = tmp.path().join("config");
+    std::fs::create_dir_all(&home).unwrap();
+    std::fs::create_dir_all(&xdg).unwrap();
+    let old_home = std::env::var_os("HOME");
+    let old_xdg = std::env::var_os("XDG_CONFIG_HOME");
+    std::env::set_var("HOME", &home);
+    std::env::set_var("XDG_CONFIG_HOME", &xdg);
+    let _env = EnvGuard {
+        _lock: lock,
+        _tmp: tmp,
+        old_home,
+        old_xdg,
+    };
+
+    let (mgr, acct, evt_tx, dir) = setup_test_harness().await;
+    let accts_db = dir.path().join("accounts2.db");
+    let acct_store = AccountStore::open(&accts_db).unwrap();
+    let mut acct_mgr = AccountManager::new(acct_store).unwrap();
+    let a1 = acct_mgr
+        .register(ac_core::types::Account::new(
+            "WS Source".into(),
+            "agy".into(),
+            vec!["agy".into()],
+            "ref-a".into(),
+            2,
+            vec![],
+        ))
+        .unwrap();
+    let a2 = acct_mgr
+        .register(ac_core::types::Account::new(
+            "WS Target".into(),
+            "agy".into(),
+            vec!["agy".into()],
+            "ref-b".into(),
+            2,
+            vec![],
+        ))
+        .unwrap();
+    let acct_handle = AccountManagerHandle::new(acct_mgr);
+    let _ = acct;
+
+    // Seed a valid conversation in a1's profile
+    let cid = "ws-conv-001";
+    let a1_agy = ac_core::agy_auth::profile_dir(&a1)
+        .unwrap()
+        .join(".gemini/antigravity-cli");
+    std::fs::create_dir_all(a1_agy.join("conversations")).unwrap();
+    let conn = rusqlite::Connection::open(a1_agy.join("conversations").join(format!("{cid}.db"))).unwrap();
+    conn.execute("CREATE TABLE steps (id INTEGER PRIMARY KEY, txt TEXT)", [])
+        .unwrap();
+    conn.execute("INSERT INTO steps (txt) VALUES ('ws-step')", [])
+        .unwrap();
+    drop(conn);
+    let sum_conn = rusqlite::Connection::open(a1_agy.join("conversation_summaries.db")).unwrap();
+    sum_conn
+        .execute(
+            "CREATE TABLE conversation_summaries (conversation_id TEXT PRIMARY KEY, title TEXT, preview TEXT, step_count INTEGER, last_modified_time TEXT, workspace_uris TEXT)",
+            [],
+        )
+        .unwrap();
+    sum_conn
+        .execute(
+            "INSERT INTO conversation_summaries VALUES (?1, 'WS Chat', 'WS Preview', 1, '2026-11-24T12:00:00Z', '[]')",
+            [cid],
+        )
+        .unwrap();
+    drop(sum_conn);
+    std::fs::write(a1_agy.join("antigravity-oauth-token"), "WS_SECRET_A").unwrap();
+
+    let tokens = TokenRegistry::new()
+        .with_token("admin-key", TokenScope::Admin)
+        .with_token("read-key", TokenScope::Read);
+    let ws_server = WsServer::bind("127.0.0.1:0", mgr, evt_tx, tokens)
+        .await
+        .unwrap()
+        .with_account_manager(acct_handle);
+    let local_addr = ws_server.local_addr().unwrap();
+    tokio::spawn(async move { ws_server.run().await });
+
+    // 1. Read token: list & show allowed, share rejected with PermissionDenied
+    let (mut ws_read, _) = connect_async(format!("ws://{local_addr}/?token=read-key"))
+        .await
+        .unwrap();
+
+    let list_req = json!({
+        "v": 1,
+        "id": "ws-list",
+        "cmd": "conversation.list",
+        "params": { "account_id": "WS Source" }
+    });
+    ws_read
+        .send(Message::Text(serde_json::to_string(&list_req).unwrap().into()))
+        .await
+        .unwrap();
+    let resp: ApiResponse =
+        serde_json::from_str(&ws_read.next().await.unwrap().unwrap().to_string()).unwrap();
+    assert!(resp.ok, "got: {:?}", resp);
+    assert_eq!(resp.result.unwrap()["conversations"].as_array().unwrap().len(), 1);
+
+    let show_req = json!({
+        "v": 1,
+        "id": "ws-show",
+        "cmd": "conversation.show",
+        "params": { "conversation_id": cid, "account_id": "WS Source" }
+    });
+    ws_read
+        .send(Message::Text(serde_json::to_string(&show_req).unwrap().into()))
+        .await
+        .unwrap();
+    let resp: ApiResponse =
+        serde_json::from_str(&ws_read.next().await.unwrap().unwrap().to_string()).unwrap();
+    assert!(resp.ok, "got: {:?}", resp);
+    assert_eq!(resp.result.unwrap()["title"], "WS Chat");
+
+    let share_req = json!({
+        "v": 1,
+        "id": "ws-share-denied",
+        "cmd": "conversation.share",
+        "params": {
+            "conversation_id": cid,
+            "target_account_id": "WS Target",
+            "source_account_id": "WS Source"
+        }
+    });
+    ws_read
+        .send(Message::Text(serde_json::to_string(&share_req).unwrap().into()))
+        .await
+        .unwrap();
+    let resp: ApiResponse =
+        serde_json::from_str(&ws_read.next().await.unwrap().unwrap().to_string()).unwrap();
+    assert!(!resp.ok);
+    assert_eq!(resp.error.unwrap().code, "PermissionDenied");
+
+    // 2. Admin token: share succeeds cleanly
+    let (mut ws_admin, _) = connect_async(format!("ws://{local_addr}/?token=admin-key"))
+        .await
+        .unwrap();
+    ws_admin
+        .send(Message::Text(serde_json::to_string(&share_req).unwrap().into()))
+        .await
+        .unwrap();
+    let resp: ApiResponse =
+        serde_json::from_str(&ws_admin.next().await.unwrap().unwrap().to_string()).unwrap();
+    assert!(resp.ok, "got: {:?}", resp);
+    let a2_agy = ac_core::agy_auth::profile_dir(&a2)
+        .unwrap()
+        .join(".gemini/antigravity-cli");
+    assert!(a2_agy.join("conversations").join(format!("{cid}.db")).is_file());
+    assert!(!a2_agy.join("antigravity-oauth-token").exists());
+}

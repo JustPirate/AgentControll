@@ -206,10 +206,8 @@ impl AdapterFactory for CompositeAdapterFactory {
                 let launch_opts = crate::agy_launch::AgyLaunchOptions::from_agent_config(
                     ctx.agent_config.as_ref(),
                 );
-                if let Some(cid) = &launch_opts.conversation_id {
-                    if let Some(aid) = &ctx.account_id {
-                        crate::agy_discovery::link_conversation_to_profile(aid, cid, None)?;
-                    }
+                if let Some(aid) = &ctx.account_id {
+                    Self::ensure_agy_conversation(aid, &launch_opts)?;
                 }
                 agy_cfg.args.extend(launch_opts.args());
                 if launch_opts.conversation_id.is_none() {
@@ -250,6 +248,23 @@ impl AdapterFactory for CompositeAdapterFactory {
 }
 
 impl CompositeAdapterFactory {
+    fn ensure_agy_conversation(
+        aid: &Id,
+        launch_opts: &crate::agy_launch::AgyLaunchOptions,
+    ) -> Result<()> {
+        if let Some(cid) = &launch_opts.conversation_id {
+            crate::agy_discovery::import_conversation_to_profile(
+                aid,
+                cid,
+                launch_opts.source_account_id.as_ref(),
+                None,
+                None,
+                false,
+            )?;
+        }
+        Ok(())
+    }
+
     fn preflight_agy(ctx: &SessionContext) -> Result<()> {
         let (Some(aid), Some(cref)) = (&ctx.account_id, &ctx.credential_ref) else {
             return Err(crate::agy_auth::AgyAuthError::NoAccountSelected.into());
@@ -257,9 +272,7 @@ impl CompositeAdapterFactory {
         crate::agy_auth::validate_credential(cref, &aid.0)?;
         let launch_opts =
             crate::agy_launch::AgyLaunchOptions::from_agent_config(ctx.agent_config.as_ref());
-        if let Some(cid) = &launch_opts.conversation_id {
-            crate::agy_discovery::link_conversation_to_profile(aid, cid, None)?;
-        }
+        Self::ensure_agy_conversation(aid, &launch_opts)?;
         Ok(())
     }
 }

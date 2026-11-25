@@ -718,6 +718,7 @@ pub fn launch_options(app: &App, form: &StartSessionForm) -> Result<AgyLaunchOpt
         model: models.get(form.model_index).and_then(|(id, _)| id.clone()),
         working_dir: Some(dir.display().to_string()),
         conversation_id,
+        source_account_id: None,
         initial_rows,
         initial_cols,
     })

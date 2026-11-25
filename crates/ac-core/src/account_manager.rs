@@ -451,6 +451,28 @@ impl AccountManager {
 
     // ── Account selection ─────────────────────────────────────────────────
 
+    /// Resolve an account by exact ID or unambiguous case-insensitive label,
+    /// without enforcing availability, agent-type support, or concurrency limits.
+    pub fn resolve_account(&self, id_or_label: &str) -> Result<&Account> {
+        let needle = id_or_label.trim();
+        if needle.is_empty() {
+            bail!("AccountNotFound: account '{}' not found", id_or_label);
+        }
+        if let Some(a) = self.accounts.get(needle) {
+            return Ok(a);
+        }
+        let by_label = self.find_by_label(needle);
+        match by_label.len() {
+            1 => Ok(by_label[0]),
+            0 => bail!("AccountNotFound: account '{}' not found", id_or_label),
+            n => bail!(
+                "AmbiguousAccount: {} accounts are named '{}'; select one by account ID",
+                n,
+                needle
+            ),
+        }
+    }
+
     /// Explicit selection: validate that an account exists, is active, supports
     /// the agent type, and has capacity under its concurrency limit.
     /// Returns structured errors when requirements are not satisfied.
@@ -459,22 +481,7 @@ impl AccountManager {
         account_id: &Id,
         agent_type: &str,
     ) -> Result<&Account> {
-        // Exact ID first; a label is accepted only when it is unambiguous.
-        let account = match self.accounts.get(&account_id.0) {
-            Some(a) => a,
-            None => {
-                let by_label = self.find_by_label(&account_id.0);
-                match by_label.len() {
-                    1 => by_label[0],
-                    0 => bail!("AccountNotFound: account {} not found", account_id),
-                    n => bail!(
-                        "AmbiguousAccount: {} accounts are named '{}'; select one by account ID",
-                        n,
-                        account_id
-                    ),
-                }
-            }
-        };
+        let account = self.resolve_account(&account_id.0)?;
 
         if !account.supports_agent_type(agent_type) {
             bail!(
@@ -880,5 +887,67 @@ mod tests {
             assert_eq!(a.label, "persisted");
             assert!(a.tags.contains(&"tag1".to_string()));
         }
+    }
+
+    #[test]
+    fn resolve_account_ignores_state_and_capacity_limits() {
+        let mut mgr = manager();
+        let mut disabled = make_account("Disabled Work", vec![]);
+        disabled.concurrency_cap = 1;
+        let id_disabled = mgr.register(disabled).unwrap();
+        mgr.disable(&id_disabled).unwrap();
+
+        let id_rate_limited = mgr
+            .register(make_account("RateLimited Personal", vec![]))
+            .unwrap();
+        mgr.apply_rate_limit(&id_rate_limited, None).unwrap();
+
+        let mut full = make_account("Full Capacity", vec![]);
+        full.concurrency_cap = 1;
+        let id_full = mgr.register(full).unwrap();
+        mgr.increment_sessions(&id_full).unwrap();
+
+        // Lookup by ID and case-insensitive unambiguous label works regardless of state/cap
+        assert_eq!(mgr.resolve_account(&id_disabled.0).unwrap().id, id_disabled);
+        assert_eq!(mgr.resolve_account("disabled work").unwrap().id, id_disabled);
+        assert_eq!(
+            mgr.resolve_account("RATELIMITED PERSONAL").unwrap().id,
+            id_rate_limited
+        );
+        assert_eq!(mgr.resolve_account("Full Capacity").unwrap().id, id_full);
+
+        // validate_and_select_explicit still enforces state & capacity
+        assert!(mgr
+            .validate_and_select_explicit(&id_disabled, "mock")
+            .unwrap_err()
+            .to_string()
+            .contains("AccountUnavailable"));
+        assert!(mgr
+            .validate_and_select_explicit(&id_full, "mock")
+            .unwrap_err()
+            .to_string()
+            .contains("ConcurrencyLimitReached"));
+
+        // Unknown and ambiguous resolution
+        assert!(mgr
+            .resolve_account("nonexistent")
+            .unwrap_err()
+            .to_string()
+            .contains("AccountNotFound"));
+        assert!(mgr
+            .resolve_account("   ")
+            .unwrap_err()
+            .to_string()
+            .contains("AccountNotFound"));
+
+        let id_dup1 = mgr.register(make_account("SharedLabel", vec![])).unwrap();
+        let _id_dup2 = mgr.register(make_account("SharedLabel", vec![])).unwrap();
+        assert!(mgr
+            .resolve_account("SharedLabel")
+            .unwrap_err()
+            .to_string()
+            .contains("AmbiguousAccount"));
+        // Exact ID still resolves unambiguously
+        assert_eq!(mgr.resolve_account(&id_dup1.0).unwrap().id, id_dup1);
     }
 }

@@ -180,6 +180,9 @@ pub fn is_mutating_cmd(cmd: &str) -> bool {
             | "policy.update"
             | "policy.remove"
             | "policy.delete"
+            | "conversation.share"
+            | "conversation.copy"
+            | "conversation.import"
     )
 }
 
@@ -215,7 +218,8 @@ fn parse_launch(
 
     let conv = params
         .get("conversation_id")
-        .or_else(|| params.get("conversation"))
+        .filter(|v| !v.is_null())
+        .or_else(|| params.get("conversation").filter(|v| !v.is_null()))
         .and_then(|v| v.as_str())
         .map(|s| s.trim())
         .filter(|s| !s.is_empty());
@@ -229,8 +233,9 @@ fn parse_launch(
 
     let cwd = params
         .get("working_dir")
-        .or_else(|| params.get("working_directory"))
-        .or_else(|| params.get("cwd"))
+        .filter(|v| !v.is_null())
+        .or_else(|| params.get("working_directory").filter(|v| !v.is_null()))
+        .or_else(|| params.get("cwd").filter(|v| !v.is_null()))
         .and_then(|v| v.as_str())
         .map(|s| s.trim())
         .filter(|s| !s.is_empty());
@@ -238,6 +243,21 @@ fn parse_launch(
         let mut l = launch.unwrap_or_default();
         if l.working_dir.is_none() {
             l.working_dir = Some(dir.to_string());
+        }
+        launch = Some(l);
+    }
+
+    let source_acct = params
+        .get("source_account_id")
+        .filter(|v| !v.is_null())
+        .or_else(|| params.get("source_account").filter(|v| !v.is_null()))
+        .and_then(|v| v.as_str())
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty());
+    if let Some(sa) = source_acct {
+        let mut l = launch.unwrap_or_default();
+        if l.source_account_id.is_none() {
+            l.source_account_id = Some(Id::from(sa));
         }
         launch = Some(l);
     }
@@ -282,19 +302,8 @@ pub async fn dispatch_request(
 
     let family = req.cmd.split('.').next().unwrap_or("");
     match family {
-        "session" => handle_session_cmd(req, session_mgr).await,
-        "conversation" => {
-            if req.cmd == "conversation.list" {
-                match crate::agy_discovery::discover_all_conversations(None, None) {
-                    Ok(conversations) => {
-                        ApiResponse::ok(&req.id, json!({ "conversations": conversations }))
-                    }
-                    Err(e) => ApiResponse::err(&req.id, "InternalError", e.to_string()),
-                }
-            } else {
-                ApiResponse::err(&req.id, "NotFound", format!("Unknown command: {}", req.cmd))
-            }
-        }
+        "session" => handle_session_cmd_with_accounts(req, session_mgr, account_mgr).await,
+        "conversation" => handle_conversation_cmd(req, account_mgr),
         "account" => handle_account_cmd(req, account_mgr, session_mgr).await,
         "project" => handle_project_cmd(req, project_registry).await,
         "interaction" => handle_interaction_cmd(req, session_mgr, interaction_hub).await,
@@ -434,6 +443,14 @@ async fn handle_connection(
 // ── Session commands ──────────────────────────────────────────────────────────
 
 pub async fn handle_session_cmd(req: &ApiRequest, mgr: &SessionManagerHandle) -> ApiResponse {
+    handle_session_cmd_with_accounts(req, mgr, &None).await
+}
+
+async fn handle_session_cmd_with_accounts(
+    req: &ApiRequest,
+    mgr: &SessionManagerHandle,
+    account_mgr: &Option<AccountManagerHandle>,
+) -> ApiResponse {
     match req.cmd.as_str() {
         "session.create" => {
             let task = req.params["task_description"]
@@ -492,7 +509,16 @@ pub async fn handle_session_cmd(req: &ApiRequest, mgr: &SessionManagerHandle) ->
             };
             match mgr.start(id.clone()).await {
                 Ok(()) => ApiResponse::ok(&req.id, json!({"session_id": id})),
-                Err(e) => ApiResponse::err(&req.id, "InvalidState", e.to_string()),
+                Err(e) => {
+                    if let Err(rm_err) = mgr.remove(id.clone()).await {
+                        tracing::warn!(
+                            "session.run: failed to clean up session {} after start failure: {}",
+                            id,
+                            rm_err
+                        );
+                    }
+                    ApiResponse::err(&req.id, "InvalidState", e.to_string())
+                }
             }
         }
         "session.pause" => {
@@ -542,7 +568,8 @@ pub async fn handle_session_cmd(req: &ApiRequest, mgr: &SessionManagerHandle) ->
         },
         "session.discover" => {
             match crate::agy_discovery::discover_all_conversations(None, None) {
-                Ok(conversations) => {
+                Ok(mut conversations) => {
+                    enrich_conversation_labels(&mut conversations, account_mgr);
                     ApiResponse::ok(&req.id, json!({ "conversations": conversations }))
                 }
                 Err(e) => ApiResponse::err(&req.id, "InternalError", e.to_string()),
@@ -1367,11 +1394,319 @@ fn get_id(params: &serde_json::Value, field: &str) -> Result<Id> {
         .ok_or_else(|| anyhow::anyhow!("Missing required param: {field}"))
 }
 
+fn enrich_conversation_labels(
+    conversations: &mut [crate::agy_discovery::DiscoveredConversation],
+    account_mgr: &Option<AccountManagerHandle>,
+) {
+    let Some(h) = account_mgr else {
+        return;
+    };
+    let mgr = h.0.lock().unwrap();
+    for conv in conversations {
+        if let Some(ref aid) = conv.account_id {
+            if let Some(acct) = mgr.get(aid) {
+                conv.account_label = Some(acct.label.clone());
+            }
+        }
+    }
+}
+
+fn resolve_account_id_for_ipc(
+    raw: &str,
+    account_mgr: &Option<AccountManagerHandle>,
+) -> Result<(Id, Option<String>)> {
+    match account_mgr {
+        Some(h) => {
+            let mgr = h.0.lock().unwrap();
+            let acct = mgr.resolve_account(raw)?;
+            Ok((acct.id.clone(), Some(acct.label.clone())))
+        }
+        None => Ok((Id::from(raw), None)),
+    }
+}
+
+fn handle_conversation_cmd(
+    req: &ApiRequest,
+    account_mgr: &Option<AccountManagerHandle>,
+) -> ApiResponse {
+    match req.cmd.as_str() {
+        "conversation.list" => {
+            let filter_raw = match req.params.get("account_id") {
+                None | Some(serde_json::Value::Null) => None,
+                Some(v) => match v.as_str() {
+                    Some(s) => {
+                        let t = s.trim();
+                        if t.is_empty() { None } else { Some(t) }
+                    }
+                    None => {
+                        return ApiResponse::err(
+                            &req.id,
+                            "ValidationError",
+                            "Invalid 'account_id' parameter: expected string",
+                        );
+                    }
+                },
+            };
+
+            let filter_id = if let Some(raw) = filter_raw {
+                match resolve_account_id_for_ipc(raw, account_mgr) {
+                    Ok((id, _)) => Some(id),
+                    Err(e) => return ApiResponse::err(&req.id, classify_error(&e), e.to_string()),
+                }
+            } else {
+                None
+            };
+
+            match crate::agy_discovery::discover_all_conversations(None, None) {
+                Ok(mut conversations) => {
+                    enrich_conversation_labels(&mut conversations, account_mgr);
+                    if let Some(fid) = filter_id {
+                        conversations.retain(|c| c.account_id.as_ref() == Some(&fid));
+                    }
+                    ApiResponse::ok(&req.id, json!({ "conversations": conversations }))
+                }
+                Err(e) => ApiResponse::err(&req.id, "InternalError", e.to_string()),
+            }
+        }
+        "conversation.show" | "conversation.get" | "conversation.history" => {
+            let cid = match req
+                .params
+                .get("conversation_id")
+                .filter(|v| !v.is_null())
+                .or_else(|| req.params.get("conversation").filter(|v| !v.is_null()))
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                Some(c) if crate::agy_launch::is_valid_conversation_id(c) => c,
+                Some(c) => {
+                    return ApiResponse::err(
+                        &req.id,
+                        "ValidationError",
+                        format!("Invalid conversation_id: {c}"),
+                    );
+                }
+                None => {
+                    return ApiResponse::err(
+                        &req.id,
+                        "ValidationError",
+                        "Missing required param: conversation_id",
+                    );
+                }
+            };
+
+            let source_raw = match req
+                .params
+                .get("account_id")
+                .filter(|v| !v.is_null())
+                .or_else(|| {
+                    req.params
+                        .get("source_account_id")
+                        .filter(|v| !v.is_null())
+                })
+            {
+                None | Some(serde_json::Value::Null) => None,
+                Some(v) => match v.as_str() {
+                    Some(s) => {
+                        let t = s.trim();
+                        if t.is_empty() { None } else { Some(t) }
+                    }
+                    None => {
+                        return ApiResponse::err(
+                            &req.id,
+                            "ValidationError",
+                            "Invalid 'account_id' parameter: expected string",
+                        );
+                    }
+                },
+            };
+
+            let source_id = if let Some(raw) = source_raw {
+                match resolve_account_id_for_ipc(raw, account_mgr) {
+                    Ok((id, _)) => Some(id),
+                    Err(e) => return ApiResponse::err(&req.id, classify_error(&e), e.to_string()),
+                }
+            } else {
+                None
+            };
+
+            let limit = match req.params.get("limit") {
+                None | Some(serde_json::Value::Null) => None,
+                Some(v) => match v.as_u64().and_then(|n| usize::try_from(n).ok()) {
+                    Some(n) => Some(n),
+                    None => {
+                        return ApiResponse::err(
+                            &req.id,
+                            "ValidationError",
+                            "Invalid 'limit' parameter: expected non-negative integer",
+                        );
+                    }
+                },
+            };
+
+            match crate::agy_discovery::read_conversation_history(
+                cid,
+                source_id.as_ref(),
+                None,
+                None,
+                limit,
+            ) {
+                Ok(mut history) => {
+                    if history.source_account_label.is_none() {
+                        if let (Some(ref aid), Some(h)) = (&history.source_account_id, account_mgr)
+                        {
+                            if let Some(acct) = h.0.lock().unwrap().get(aid) {
+                                history.source_account_label = Some(acct.label.clone());
+                            }
+                        }
+                    }
+                    match serde_json::to_value(&history) {
+                        Ok(val) => ApiResponse::ok(&req.id, val),
+                        Err(e) => ApiResponse::err(&req.id, "InternalError", e.to_string()),
+                    }
+                }
+                Err(e) => ApiResponse::err(&req.id, classify_error(&e), e.to_string()),
+            }
+        }
+        "conversation.share" | "conversation.copy" | "conversation.import" => {
+            let cid = match req
+                .params
+                .get("conversation_id")
+                .filter(|v| !v.is_null())
+                .or_else(|| req.params.get("conversation").filter(|v| !v.is_null()))
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                Some(c) if crate::agy_launch::is_valid_conversation_id(c) => c,
+                Some(c) => {
+                    return ApiResponse::err(
+                        &req.id,
+                        "ValidationError",
+                        format!("Invalid conversation_id: {c}"),
+                    );
+                }
+                None => {
+                    return ApiResponse::err(
+                        &req.id,
+                        "ValidationError",
+                        "Missing required param: conversation_id",
+                    );
+                }
+            };
+
+            let target_raw = match req
+                .params
+                .get("target_account_id")
+                .filter(|v| !v.is_null())
+                .or_else(|| req.params.get("to_account_id").filter(|v| !v.is_null()))
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                Some(s) => s,
+                None => {
+                    return ApiResponse::err(
+                        &req.id,
+                        "ValidationError",
+                        "Missing required param: target_account_id",
+                    );
+                }
+            };
+
+            let (target_id, target_label) = match resolve_account_id_for_ipc(target_raw, account_mgr)
+            {
+                Ok(pair) => pair,
+                Err(e) => return ApiResponse::err(&req.id, classify_error(&e), e.to_string()),
+            };
+
+            let source_raw = match req
+                .params
+                .get("source_account_id")
+                .filter(|v| !v.is_null())
+                .or_else(|| req.params.get("from_account_id").filter(|v| !v.is_null()))
+            {
+                None | Some(serde_json::Value::Null) => None,
+                Some(v) => match v.as_str() {
+                    Some(s) => {
+                        let t = s.trim();
+                        if t.is_empty() { None } else { Some(t) }
+                    }
+                    None => {
+                        return ApiResponse::err(
+                            &req.id,
+                            "ValidationError",
+                            "Invalid 'source_account_id' parameter: expected string",
+                        );
+                    }
+                },
+            };
+
+            let source_id = if let Some(raw) = source_raw {
+                match resolve_account_id_for_ipc(raw, account_mgr) {
+                    Ok((id, _)) => Some(id),
+                    Err(e) => return ApiResponse::err(&req.id, classify_error(&e), e.to_string()),
+                }
+            } else {
+                None
+            };
+
+            let overwrite = match req.params.get("overwrite") {
+                None | Some(serde_json::Value::Null) => false,
+                Some(v) => match v.as_bool() {
+                    Some(b) => b,
+                    None => {
+                        return ApiResponse::err(
+                            &req.id,
+                            "ValidationError",
+                            "Invalid 'overwrite' parameter: expected boolean",
+                        );
+                    }
+                },
+            };
+
+            match crate::agy_discovery::import_conversation_to_profile(
+                &target_id,
+                cid,
+                source_id.as_ref(),
+                None,
+                None,
+                overwrite,
+            ) {
+                Ok(res) => {
+                    let mut val = match serde_json::to_value(&res) {
+                        Ok(v) => v,
+                        Err(e) => return ApiResponse::err(&req.id, "InternalError", e.to_string()),
+                    };
+                    if let Some(obj) = val.as_object_mut() {
+                        if let Some(lbl) = target_label {
+                            obj.insert("target_account_label".into(), serde_json::Value::String(lbl));
+                        }
+                        if let (Some(ref sid), Some(h)) = (&res.source_account_id, account_mgr) {
+                            if let Some(acct) = h.0.lock().unwrap().get(sid) {
+                                obj.insert(
+                                    "source_account_label".into(),
+                                    serde_json::Value::String(acct.label.clone()),
+                                );
+                            }
+                        }
+                    }
+                    ApiResponse::ok(&req.id, val)
+                }
+                Err(e) => ApiResponse::err(&req.id, classify_error(&e), e.to_string()),
+            }
+        }
+        other => ApiResponse::err(&req.id, "NotFound", format!("Unknown command: {other}")),
+    }
+}
+
 /// Map an error message to a standard error code.
 fn classify_error(e: &anyhow::Error) -> &'static str {
     let msg = e.to_string();
     if msg.contains("AccountNotFound") {
         "AccountNotFound"
+    } else if msg.contains("AmbiguousAccount") {
+        "AmbiguousAccount"
     } else if msg.contains("IncompatibleAccount") {
         "IncompatibleAccount"
     } else if msg.contains("AccountUnavailable") {

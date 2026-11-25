@@ -171,6 +171,11 @@ pub struct AgyLaunchOptions {
     /// Conversation ID to resume (passed via `--conversation <id>`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub conversation_id: Option<String>,
+
+    /// Optional source account ID to import `conversation_id` from when resuming
+    /// a conversation belonging to another account.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_account_id: Option<Id>,
 }
 
 impl AgyLaunchOptions {
@@ -195,6 +200,19 @@ impl AgyLaunchOptions {
         if let Some(c) = &self.conversation_id {
             if !is_valid_conversation_id(c) {
                 return Err(format!("invalid conversation id: {c}"));
+            }
+        }
+        if let Some(sa) = &self.source_account_id {
+            if sa.0.chars().any(|c| c.is_control()) {
+                return Err(format!("invalid source account id: {}", sa.0));
+            }
+            let s = sa.0.trim();
+            if s.is_empty()
+                || s.contains('/')
+                || s.contains('\\')
+                || s.contains("..")
+            {
+                return Err(format!("invalid source account id: {}", sa.0));
             }
         }
         Ok(())
@@ -288,6 +306,15 @@ impl AgyLaunchOptions {
             if is_valid_conversation_id(c) {
                 opts.conversation_id = Some(c.to_string());
             }
+        }
+
+        if let Some(sa) = v
+            .get("source_account_id")
+            .and_then(|s| s.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            opts.source_account_id = Some(Id::from(sa));
         }
 
         opts
@@ -613,5 +640,79 @@ mod tests {
             resolve_dir_input("", cwd, home),
             PathBuf::from("/work/here")
         );
+    }
+
+    #[test]
+    fn source_account_id_serde_validate_and_args() {
+        let mut opts = AgyLaunchOptions::default();
+        opts.conversation_id = Some("conv-123".into());
+        opts.source_account_id = Some(Id("Personal Google".into()));
+
+        // Never emitted on agy CLI args
+        assert_eq!(opts.args(), vec!["--conversation", "conv-123"]);
+
+        // Validation accepts labels and IDs, rejects empty/traversal
+        assert!(opts.validate().is_ok());
+
+        let mut bad = opts.clone();
+        bad.source_account_id = Some(Id("../escape".into()));
+        assert!(bad.validate().is_err());
+
+        bad.source_account_id = Some(Id("a/b".into()));
+        assert!(bad.validate().is_err());
+
+        bad.source_account_id = Some(Id("a\\b".into()));
+        assert!(bad.validate().is_err());
+
+        bad.source_account_id = Some(Id("   ".into()));
+        assert!(bad.validate().is_err());
+
+        bad.source_account_id = Some(Id("acct\0bad".into()));
+        assert!(bad.validate().is_err());
+
+        bad.source_account_id = Some(Id("acct\nbad".into()));
+        assert!(bad.validate().is_err());
+
+        for ctrl_val in [
+            "acct-1\n",
+            "\nacct-1",
+            "\tacct-1",
+            "acct\r",
+            "acct\t",
+            "acct\u{85}",
+        ] {
+            bad.source_account_id = Some(Id(ctrl_val.into()));
+            let err = bad
+                .validate()
+                .expect_err(&format!("expected control char rejection for {:?}", ctrl_val));
+            assert!(
+                err.contains("invalid source account id"),
+                "unexpected error for {:?}: {}",
+                ctrl_val,
+                err
+            );
+        }
+
+        // Serde round-trip and skip_serializing_if
+        let json_val = serde_json::to_value(&opts).unwrap();
+        assert_eq!(json_val["source_account_id"], "Personal Google");
+        let decoded = AgyLaunchOptions::from_agent_config(Some(&json_val));
+        assert_eq!(decoded.source_account_id, Some(Id("Personal Google".into())));
+
+        let default_json = serde_json::to_value(AgyLaunchOptions::default()).unwrap();
+        assert!(default_json.get("source_account_id").is_none());
+
+        // Legacy fallback path in from_agent_config
+        let legacy_val = serde_json::json!({
+            "execution_mode": "bogus",
+            "source_account_id": "  acct-src-1  ",
+            "conversation_id": "conv-456"
+        });
+        let legacy_decoded = AgyLaunchOptions::from_agent_config(Some(&legacy_val));
+        assert_eq!(
+            legacy_decoded.source_account_id,
+            Some(Id("acct-src-1".into()))
+        );
+        assert_eq!(legacy_decoded.conversation_id.as_deref(), Some("conv-456"));
     }
 }

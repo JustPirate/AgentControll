@@ -249,7 +249,9 @@ impl SessionManager {
                 "Recovery: session {} was orphaned at shutdown → Crashed",
                 sid
             );
-            self.do_transition(&sid, SessionState::Crashed, "system")?;
+            if let Err(e) = self.do_transition(&sid, SessionState::Crashed, "system") {
+                warn!("Recovery: failed to mark session {} Crashed: {}", sid, e);
+            }
         }
 
         self.reconcile_account_loads();
@@ -517,7 +519,14 @@ impl SessionManager {
         explicit_account_id: Option<Id>,
         launch: Option<crate::agy_launch::AgyLaunchOptions>,
     ) -> Result<Id> {
-        if let Some(l) = &launch {
+        let mut launch = launch;
+        if let Some(ref mut l) = launch {
+            if let Some(ref sa) = l.source_account_id {
+                if let Some(h) = &self.account_mgr {
+                    let resolved = h.0.lock().unwrap().resolve_account(&sa.0)?.id.clone();
+                    l.source_account_id = Some(resolved);
+                }
+            }
             l.validate()
                 .map_err(|e| anyhow::anyhow!("ValidationError: {e}"))?;
         }
@@ -673,15 +682,21 @@ impl SessionManager {
         let session = self.sessions.get(&session_id.0).unwrap();
 
         // Validate conversation exists if conversation_id is specified
-        if let Some(cid) = session
-            .launch
-            .as_ref()
-            .and_then(|l| l.conversation_id.as_ref())
-        {
-            if crate::agy_discovery::find_conversation_file(cid, None, None).is_none() {
-                bail!(
-                    "Cannot resume conversation '{cid}': conversation file is missing or corrupted"
-                );
+        if let Some(l) = session.launch.as_ref() {
+            if let Some(cid) = l.conversation_id.as_ref() {
+                if crate::agy_discovery::find_conversation_file_for(
+                    cid,
+                    session.account_id.as_ref(),
+                    l.source_account_id.as_ref(),
+                    None,
+                    None,
+                )
+                .is_none()
+                {
+                    bail!(
+                        "Cannot resume conversation '{cid}': conversation file is missing or corrupted"
+                    );
+                }
             }
         }
 
@@ -1550,26 +1565,42 @@ impl SessionManager {
             };
         let target_account_id = resolved_target_id;
 
-        // 2b. Preflight the successor (e.g. credential validation) BEFORE the
-        // predecessor is stopped, so a bad target never leaves the user with
+        let mut successor_launch = launch.clone();
+        if let (Some(ref mut l), Some(ref old_aid)) = (&mut successor_launch, &old_account_id) {
+            if l.conversation_id.is_some() && old_aid != &target_account_id {
+                l.source_account_id = Some(old_aid.clone());
+            }
+        }
+
+        // 2b. Preflight the successor (e.g. credential validation & conversation import)
+        // BEFORE the predecessor is stopped, so a bad target never leaves the user with
         // no running session and never falls back to another login.
-        let probe_ctx = crate::types::SessionContext::new(
+        let mut probe_ctx = crate::types::SessionContext::new(
             Id::new(),
             task_description.clone(),
             agent_type.clone(),
         )
         .with_account(target_account_id.clone(), target_credential_ref.clone());
+        probe_ctx.workspace_path = workspace_path.clone();
+        probe_ctx.agent_config = successor_launch
+            .as_ref()
+            .and_then(|l| serde_json::to_value(l).ok());
         if let Err(e) = self.adapter_factory.preflight(&probe_ctx) {
+            let reason = if e.downcast_ref::<crate::agy_auth::AgyAuthError>().is_some() {
+                "target account credential check failed".to_string()
+            } else {
+                e.to_string()
+            };
             let _ = self.emit(AgentEvent::new(
                 EventKind::SessionHandOffFailed,
                 Some(predecessor_id.clone()),
-                json!({ "target_account_id": target_account_id, "reason": "target account credential check failed" }),
+                json!({ "target_account_id": target_account_id, "reason": reason }),
                 "system",
             ));
             let _ = self.emit(AgentEvent::new(
                 EventKind::AccountSwitchFailed,
                 Some(predecessor_id.clone()),
-                json!({ "target_account_id": target_account_id, "reason": "target account credential check failed" }),
+                json!({ "target_account_id": target_account_id, "reason": reason }),
                 "system",
             ));
             return Err(e);
@@ -1673,7 +1704,7 @@ impl SessionManager {
         successor.workspace_id = workspace_id.clone(); // Workspace preserved!
         successor.predecessor_id = Some(predecessor_id.clone());
         successor.context_snapshot_id = Some(snapshot.id.clone());
-        successor.launch = launch.clone();
+        successor.launch = successor_launch.clone();
         self.sessions.insert(successor_id.0.clone(), successor);
 
         // Increment target account load
@@ -1692,7 +1723,7 @@ impl SessionManager {
                 "workspace_id": workspace_id,
                 "predecessor_id": predecessor_id,
                 "context_snapshot_id": snapshot.id,
-                "launch": launch,
+                "launch": successor_launch,
             }),
             "system",
         ))?;
@@ -1726,7 +1757,7 @@ impl SessionManager {
             credential_ref: Some(target_credential_ref),
             account_id: Some(target_account_id.clone()),
             context_snapshot: Some(snapshot.to_context_string()),
-            agent_config: launch.and_then(|l| serde_json::to_value(l).ok()),
+            agent_config: successor_launch.and_then(|l| serde_json::to_value(l).ok()),
         };
 
         let (adapter_event_tx, adapter_event_rx) = mpsc::channel(512);
