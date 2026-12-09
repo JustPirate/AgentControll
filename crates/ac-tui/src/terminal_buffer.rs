@@ -515,6 +515,10 @@ pub struct TerminalBuffer {
     pub rows: usize,
     pub cols: usize,
     alt: Option<Box<MainScreen>>,
+    /// Whether the child owns the alternate screen. `None` until a `?1049h/l`
+    /// (or compatible) sequence is seen or the state is synced from history —
+    /// a TUI attaching mid-session never sees the startup sequence.
+    alt_active: Option<bool>,
     /// DECSTBM scroll region (0-based, inclusive), alternate screen only.
     scroll_region: Option<(usize, usize)>,
     /// Autowrap is pending after writing the last column (alternate screen).
@@ -522,6 +526,8 @@ pub struct TerminalBuffer {
     last_printed: Option<char>,
     /// Whether bracketed paste mode is enabled by the running child process (?2004h/?2004l).
     pub bracketed_paste: bool,
+    /// Whether DECCKM application cursor keys mode is enabled (?1h/?1l).
+    pub application_cursor_keys: bool,
     /// Hardware cursor shape set by child process (DECSCUSR).
     pub cursor_shape: CursorShape,
     /// Dynamic window/process title set by child process (OSC 0 / OSC 2).
@@ -571,10 +577,12 @@ impl TerminalBuffer {
             rows: 24,
             cols: 80,
             alt: None,
+            alt_active: None,
             scroll_region: None,
             wrap_pending: false,
             last_printed: None,
             bracketed_paste: false,
+            application_cursor_keys: false,
             cursor_shape: CursorShape::Default,
             title: None,
             search: TerminalSearch::default(),
@@ -1261,7 +1269,21 @@ impl TerminalBuffer {
 
     /// Whether a full-screen program currently owns the (alternate) screen.
     pub fn in_alt_screen(&self) -> bool {
-        self.alt.is_some()
+        self.alt_active.unwrap_or(false)
+    }
+
+    /// Whether the alternate-screen state is known (seen in the stream or synced).
+    pub fn alt_screen_known(&self) -> bool {
+        self.alt_active.is_some()
+    }
+
+    /// Force the alternate-screen state, e.g. after syncing from event history.
+    /// Does not touch the rendered lines — the child keeps drawing either way.
+    pub fn force_alt_screen(&mut self, active: bool) {
+        self.alt_active = Some(active);
+        if !active {
+            self.alt = None;
+        }
     }
 
     /// Whether the slash-command completion popup is currently open and visible on the screen.
@@ -1439,6 +1461,7 @@ impl TerminalBuffer {
         if self.in_alt_screen() {
             return;
         }
+        self.alt_active = Some(true);
         self.alt = Some(Box::new(MainScreen {
             lines: std::mem::take(&mut self.lines),
             cursor_row: self.cursor_row,
@@ -1459,6 +1482,7 @@ impl TerminalBuffer {
     }
 
     fn leave_alt_screen(&mut self) {
+        self.alt_active = Some(false);
         if let Some(main) = self.alt.take() {
             self.lines = main.lines;
             self.cursor_row = main.cursor_row;
@@ -1823,6 +1847,7 @@ impl TerminalBuffer {
                 let set = last_char == 'h';
                 for mode in params_str[1..].split(';') {
                     match mode {
+                        "1" => self.application_cursor_keys = set,
                         "25" => self.cursor_visible = set,
                         "2004" => self.bracketed_paste = set,
                         "1049" | "1047" | "47" => {

@@ -1830,3 +1830,100 @@ fn test_backspace_with_styled_trailing_spaces_cleans_prompt_buffer_completely() 
     let (vis, _, _) = buf.get_visible_lines_wrapped(5, 80);
     assert_eq!(vis[0].spans[0].content, ">");
 }
+
+#[test]
+fn test_terminal_buffer_decckm_application_cursor_keys() {
+    let mut buf = TerminalBuffer::new(100);
+    assert!(!buf.application_cursor_keys);
+
+    buf.push_str("\x1b[?1h");
+    assert!(buf.application_cursor_keys);
+
+    buf.push_str("\x1b[?1l");
+    assert!(!buf.application_cursor_keys);
+}
+
+#[tokio::test]
+async fn test_session_detail_arrow_keys_forward_to_pty_on_main_screen() {
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    use tokio::net::UnixListener;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let sock = tmp.path().join("test.sock");
+    let listener = UnixListener::bind(&sock).unwrap();
+
+    let server = tokio::spawn(async move {
+        let mut received = Vec::new();
+        for _ in 0..6 {
+            let (stream, _) = listener.accept().await.unwrap();
+            let (reader, mut writer) = stream.into_split();
+            let mut lines = BufReader::new(reader).lines();
+            if let Some(line) = lines.next_line().await.unwrap() {
+                let v: serde_json::Value = serde_json::from_str(&line).unwrap();
+                let id = v["id"].as_str().unwrap_or("1").to_string();
+                let input = v["params"]["data"].as_str().unwrap_or("").to_string();
+                received.push(input);
+                let resp = serde_json::json!({
+                    "id": id,
+                    "ok": true,
+                    "result": {}
+                });
+                writer
+                    .write_all(format!("{}\n", resp).as_bytes())
+                    .await
+                    .unwrap();
+            }
+        }
+        received
+    });
+
+    let mut app = App::new();
+    let sid = Id::from("sess-arrow-1");
+    app.session_detail_id = Some(sid.clone());
+    // Main screen (e.g. agy 1.2.17 after ?1049l) with empty prompt history
+    let mut tb = TerminalBuffer::new(100);
+    tb.push_str("\x1b[?1049l");
+    app.session_terminal_buffers.insert(sid.0.clone(), tb);
+
+    let client = ApiClient::new(sock);
+
+    // Normal mode: Up, Down, Right, Left must all forward CSI sequences
+    for code in [KeyCode::Up, KeyCode::Down, KeyCode::Right, KeyCode::Left] {
+        event::handle_key(&mut app, &client, KeyEvent::new(code, KeyModifiers::NONE))
+            .await
+            .unwrap();
+    }
+
+    // DECCKM (?1h) enabled: Up and Left must forward SS3 sequences
+    app.session_terminal_buffers
+        .get_mut(&sid.0)
+        .unwrap()
+        .push_str("\x1b[?1h");
+    event::handle_key(
+        &mut app,
+        &client,
+        KeyEvent::new(KeyCode::Up, KeyModifiers::NONE),
+    )
+    .await
+    .unwrap();
+    event::handle_key(
+        &mut app,
+        &client,
+        KeyEvent::new(KeyCode::Left, KeyModifiers::NONE),
+    )
+    .await
+    .unwrap();
+
+    let sent = server.await.unwrap();
+    assert_eq!(
+        sent,
+        vec![
+            "\x1b[A",
+            "\x1b[B",
+            "\x1b[C",
+            "\x1b[D",
+            "\x1bOA",
+            "\x1bOD",
+        ]
+    );
+}

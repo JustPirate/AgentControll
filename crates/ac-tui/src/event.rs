@@ -810,6 +810,50 @@ pub async fn handle_paste(app: &mut App, client: &ApiClient, text: &str) -> Resu
     Ok(())
 }
 
+/// Encode an arrow key (`'A'`=Up, `'B'`=Down, `'C'`=Right, `'D'`=Left) for PTY stdin,
+/// honoring DECCKM (`?1h` application cursor keys) and Shift/Alt/Ctrl modifiers.
+pub fn arrow_escape_seq(app_cursor: bool, modifiers: KeyModifiers, dir: char) -> &'static str {
+    if modifiers.contains(KeyModifiers::SHIFT) {
+        return match dir {
+            'A' => "\x1b[1;2A",
+            'B' => "\x1b[1;2B",
+            'C' => "\x1b[1;2C",
+            _ => "\x1b[1;2D",
+        };
+    }
+    if modifiers.contains(KeyModifiers::ALT) {
+        return match dir {
+            'A' => "\x1b[1;3A",
+            'B' => "\x1b[1;3B",
+            'C' => "\x1b[1;3C",
+            _ => "\x1b[1;3D",
+        };
+    }
+    if modifiers.contains(KeyModifiers::CONTROL) {
+        return match dir {
+            'A' => "\x1b[1;5A",
+            'B' => "\x1b[1;5B",
+            'C' => "\x1b[1;5C",
+            _ => "\x1b[1;5D",
+        };
+    }
+    if app_cursor {
+        match dir {
+            'A' => "\x1bOA",
+            'B' => "\x1bOB",
+            'C' => "\x1bOC",
+            _ => "\x1bOD",
+        }
+    } else {
+        match dir {
+            'A' => "\x1b[A",
+            'B' => "\x1b[B",
+            'C' => "\x1b[C",
+            _ => "\x1b[D",
+        }
+    }
+}
+
 /// Handle a key event received from the terminal.
 pub async fn handle_key(app: &mut App, client: &ApiClient, key: KeyEvent) -> Result<()> {
     // ── 1. If a Modal dialog is open, route keystrokes to it ────────────────
@@ -2860,12 +2904,19 @@ pub async fn handle_key(app: &mut App, client: &ApiClient, key: KeyEvent) -> Res
                     && !key.modifiers.contains(KeyModifiers::SHIFT) =>
             {
                 let session_key = detail_id.0.clone();
+                let app_cursor = app
+                    .session_terminal_buffers
+                    .get(&detail_id.0)
+                    .map(|b| b.application_cursor_keys)
+                    .unwrap_or(false);
                 let is_nav = app
                     .prompt_history_for_session(&session_key)
                     .map(|h| h.is_navigating())
                     .unwrap_or(false);
                 if !is_nav && app.is_session_completion_open(&session_key) {
-                    let _ = client.send_input(&detail_id, "\x1b[A").await;
+                    let _ = client
+                        .send_input(&detail_id, arrow_escape_seq(app_cursor, key.modifiers, 'A'))
+                        .await;
                 } else {
                     let current_buf = app.session_prompt_buffer(&session_key).to_string();
                     let next_prompt = app
@@ -2895,6 +2946,11 @@ pub async fn handle_key(app: &mut App, client: &ApiClient, key: KeyEvent) -> Res
                             let _ = client.send_input(&detail_id, &seq).await;
                             app.set_session_prompt_buffer(&session_key, new_text);
                         }
+                    } else {
+                        // No local prompt history entry to cycle: forward Up arrow to PTY.
+                        let _ = client
+                            .send_input(&detail_id, arrow_escape_seq(app_cursor, key.modifiers, 'A'))
+                            .await;
                     }
                 }
             }
@@ -2903,12 +2959,19 @@ pub async fn handle_key(app: &mut App, client: &ApiClient, key: KeyEvent) -> Res
                     && !key.modifiers.contains(KeyModifiers::SHIFT) =>
             {
                 let session_key = detail_id.0.clone();
+                let app_cursor = app
+                    .session_terminal_buffers
+                    .get(&detail_id.0)
+                    .map(|b| b.application_cursor_keys)
+                    .unwrap_or(false);
                 let is_nav = app
                     .prompt_history_for_session(&session_key)
                     .map(|h| h.is_navigating())
                     .unwrap_or(false);
                 if !is_nav && app.is_session_completion_open(&session_key) {
-                    let _ = client.send_input(&detail_id, "\x1b[B").await;
+                    let _ = client
+                        .send_input(&detail_id, arrow_escape_seq(app_cursor, key.modifiers, 'B'))
+                        .await;
                 } else {
                     let current_buf = app.session_prompt_buffer(&session_key).to_string();
                     let next_prompt = app
@@ -2938,36 +3001,30 @@ pub async fn handle_key(app: &mut App, client: &ApiClient, key: KeyEvent) -> Res
                             let _ = client.send_input(&detail_id, &seq).await;
                             app.set_session_prompt_buffer(&session_key, new_text);
                         }
+                    } else {
+                        // Not navigating local prompt history: forward Down arrow to PTY.
+                        let _ = client
+                            .send_input(&detail_id, arrow_escape_seq(app_cursor, key.modifiers, 'B'))
+                            .await;
                     }
                 }
             }
-            KeyCode::Up => {
-                if key.modifiers.contains(KeyModifiers::SHIFT) {
-                    let _ = client.send_input(&detail_id, "\x1b[1;2A").await;
-                } else {
-                    let _ = client.send_input(&detail_id, "\x1b[A").await;
-                }
-            }
-            KeyCode::Down => {
-                if key.modifiers.contains(KeyModifiers::SHIFT) {
-                    let _ = client.send_input(&detail_id, "\x1b[1;2B").await;
-                } else {
-                    let _ = client.send_input(&detail_id, "\x1b[B").await;
-                }
-            }
-            KeyCode::Right => {
-                if key.modifiers.contains(KeyModifiers::SHIFT) {
-                    let _ = client.send_input(&detail_id, "\x1b[1;2C").await;
-                } else {
-                    let _ = client.send_input(&detail_id, "\x1b[C").await;
-                }
-            }
-            KeyCode::Left => {
-                if key.modifiers.contains(KeyModifiers::SHIFT) {
-                    let _ = client.send_input(&detail_id, "\x1b[1;2D").await;
-                } else {
-                    let _ = client.send_input(&detail_id, "\x1b[D").await;
-                }
+            KeyCode::Up | KeyCode::Down | KeyCode::Right | KeyCode::Left => {
+                let app_cursor = app
+                    .session_terminal_buffers
+                    .get(&detail_id.0)
+                    .map(|b| b.application_cursor_keys)
+                    .unwrap_or(false);
+                let dir = match key.code {
+                    KeyCode::Up => 'A',
+                    KeyCode::Down => 'B',
+                    KeyCode::Right => 'C',
+                    KeyCode::Left => 'D',
+                    _ => unreachable!(),
+                };
+                let _ = client
+                    .send_input(&detail_id, arrow_escape_seq(app_cursor, key.modifiers, dir))
+                    .await;
             }
             KeyCode::Home => {
                 let _ = client.send_input(&detail_id, "\x1b[H").await;
@@ -3705,19 +3762,94 @@ pub async fn refresh_data(app: &mut App, client: &ApiClient) {
     }
 }
 
+/// Scan raw output chunks for the last alternate-screen mode sequence
+/// (`CSI ? 47/1047/1049 h|l`). `state`/`tail` carry the result and a small
+/// overlap so sequences split across event chunks are still detected.
+fn scan_alt_screen_modes(
+    state: &mut Option<bool>,
+    tail: &mut Vec<u8>,
+    text: &[u8],
+) {
+    const OVERLAP: usize = 32;
+    let mut combined = std::mem::take(tail);
+    combined.extend_from_slice(text);
+    let mut i = 0;
+    while i + 3 < combined.len() {
+        if combined[i] == 0x1b && combined[i + 1] == b'[' && combined[i + 2] == b'?' {
+            let params_start = i + 3;
+            let mut j = params_start;
+            while j < combined.len() && j - params_start < 64 {
+                let c = combined[j];
+                if c == b'h' || c == b'l' {
+                    let is_alt = combined[params_start..j]
+                        .split(|&b| b == b';')
+                        .any(|t| matches!(t, b"47" | b"1047" | b"1049"));
+                    if is_alt {
+                        *state = Some(c == b'h');
+                    }
+                    break;
+                }
+                if !(0x30..=0x3f).contains(&c) {
+                    break;
+                }
+                j += 1;
+            }
+            i = j.max(i + 1);
+        } else {
+            i += 1;
+        }
+    }
+    let keep = combined.len().min(OVERLAP);
+    *tail = combined[combined.len() - keep..].to_vec();
+}
+
 pub async fn load_session_history_if_needed(app: &mut App, client: &ApiClient, session_id: &Id) {
     let needs_load = app
         .session_terminal_buffers
         .get(&session_id.0)
         .map(|b| b.total_lines() == 0)
         .unwrap_or(true);
+    let alt_unknown = app
+        .session_terminal_buffers
+        .get(&session_id.0)
+        .map(|b| !b.alt_screen_known())
+        .unwrap_or(true);
 
+    if !needs_load && !alt_unknown {
+        return;
+    }
+    let Ok(events) = client.query_events(Some(session_id), Some(2000)).await else {
+        return;
+    };
     if needs_load {
-        if let Ok(events) = client.query_events(Some(session_id), Some(2000)).await {
-            for event in events {
-                app.apply_event(event);
-            }
+        for event in events.iter().cloned() {
+            app.apply_event(event);
         }
+    }
+
+    // The live buffer may have been created mid-stream and never seen the
+    // child's `?1049h` — without it Up/Down are hijacked by prompt history.
+    // Recover the state from the last alt-screen sequence in the event log.
+    let mut alt_state: Option<bool> = None;
+    let mut tail: Vec<u8> = Vec::new();
+    for ev in &events {
+        if ev.kind != ac_core::types::EventKind::AgentOutputReceived {
+            continue;
+        }
+        let text = ev.payload["text"].as_str().unwrap_or("");
+        scan_alt_screen_modes(&mut alt_state, &mut tail, text.as_bytes());
+    }
+    // No mode sequence in the window: agy-family agents always run their
+    // full-screen TUI on the alternate screen; anything else stays on main.
+    let is_agy = app
+        .sessions
+        .iter()
+        .find(|s| &s.id == session_id)
+        .map(|s| matches!(s.agent_type.as_str(), "agy" | "antigravity"))
+        .unwrap_or(false);
+    let active = alt_state.unwrap_or(is_agy);
+    if let Some(buf) = app.session_terminal_buffers.get_mut(&session_id.0) {
+        buf.force_alt_screen(active);
     }
 }
 

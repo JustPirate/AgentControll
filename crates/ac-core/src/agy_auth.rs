@@ -532,11 +532,48 @@ fn link_entries(src: &Path, dst: &Path, filter: impl Fn(&str) -> bool) {
         if !filter(n) {
             continue;
         }
-        let target = dst.join(&name);
-        if target.symlink_metadata().is_err() {
-            let _ = std::os::unix::fs::symlink(entry.path(), &target);
-        }
+        share_path(&entry.path(), &dst.join(&name));
     }
+}
+
+/// Link `src` to `dst`, reconciling entries `agy` created in the profile before
+/// they were added to the shared sets. Missing entries are symlinked, real
+/// directories are merged child-by-child, identical or empty files are replaced
+/// by the link, and differing local files are kept as profile overrides.
+#[cfg(unix)]
+fn share_path(src: &Path, dst: &Path) {
+    use std::os::unix::fs::symlink;
+    let Ok(meta) = fs::symlink_metadata(dst) else {
+        let _ = symlink(src, dst);
+        return;
+    };
+    if meta.file_type().is_symlink() {
+        return;
+    }
+    if meta.is_dir() && src.is_dir() {
+        link_entries(src, dst, |_| true);
+        return;
+    }
+    if meta.is_file() && src.is_file() {
+        let identical = fs::read(src)
+            .ok()
+            .zip(fs::read(dst).ok())
+            .map(|(a, b)| a == b)
+            .unwrap_or(false);
+        // A zero-byte file is a placeholder `agy` creates on startup; it carries
+        // no local state, so the shared file always wins over it.
+        if identical || meta.len() == 0 {
+            if fs::remove_file(dst).is_ok() {
+                let _ = symlink(src, dst);
+            }
+        }
+        return;
+    }
+    tracing::warn!(
+        "Keeping profile-local {} (shared source {}); remove it to resync",
+        dst.display(),
+        src.display()
+    );
 }
 
 fn read_profile_token(path: &Path) -> Option<std::result::Result<AgyToken, String>> {
@@ -1624,6 +1661,41 @@ mod tests {
         assert!(profile_dir(&Id::from("../x")).is_err());
         assert!(profile_dir(&Id::from("")).is_err());
         assert!(profile_dir(&Id::from("01ABC")).is_ok());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn link_entries_reconciles_stale_profile_entries() {
+        let src = tempfile::tempdir().unwrap();
+        let dst = tempfile::tempdir().unwrap();
+        fs::create_dir_all(src.path().join("config/plugins")).unwrap();
+        fs::write(src.path().join("config/mcp_config.json"), "{\"mcpServers\":{}}").unwrap();
+        fs::write(src.path().join("config/config.json"), "{}").unwrap();
+        fs::write(src.path().join("plain.txt"), "shared").unwrap();
+
+        // Simulate entries `agy` created in the profile before sharing existed:
+        // a real `config/` dir with an empty placeholder and a divergent file.
+        let local_config = dst.path().join("config");
+        fs::create_dir_all(local_config.join("projects")).unwrap();
+        fs::write(local_config.join("mcp_config.json"), "").unwrap();
+        fs::write(local_config.join("local_only.json"), "mine").unwrap();
+        fs::write(dst.path().join("plain.txt"), "different").unwrap();
+
+        link_entries(src.path(), dst.path(), |_| true);
+
+        // Missing entries are linked, the empty placeholder is replaced, the
+        // real dir is merged (local-only files survive), differing files win.
+        assert!(dst.path().join("config/mcp_config.json").is_symlink());
+        assert!(dst.path().join("config/config.json").is_symlink());
+        assert!(dst.path().join("config/plugins").is_symlink());
+        assert_eq!(
+            fs::read_to_string(local_config.join("local_only.json")).unwrap(),
+            "mine"
+        );
+        assert_eq!(fs::read_to_string(dst.path().join("plain.txt")).unwrap(), "different");
+        // Local state inside a merged dir is preserved, not shadowed.
+        assert!(local_config.join("projects").is_dir());
+        assert!(!local_config.join("projects").is_symlink());
     }
 
     #[test]

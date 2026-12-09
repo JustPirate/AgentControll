@@ -63,6 +63,9 @@ pub fn is_valid_transition(from: &SessionState, to: &SessionState) -> bool {
         | (Working, Crashed)
         | (WaitingForHuman, Crashed)
         | (Paused, Crashed)
+        | (RateLimited, Crashed)
+        | (Stopping, Crashed)
+        | (Restarting, Crashed)
         | (Starting, Crashed)
         // Resumption / restart cycle
         | (Stopped, Starting)
@@ -279,6 +282,9 @@ mod tests {
             (Working, Crashed),
             (WaitingForHuman, Crashed),
             (Paused, Crashed),
+            (RateLimited, Crashed),
+            (Stopping, Crashed),
+            (Restarting, Crashed),
             (Starting, Crashed),
             (Crashed, Restarting),
             (Stopped, Starting),
