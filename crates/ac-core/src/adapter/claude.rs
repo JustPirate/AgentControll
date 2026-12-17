@@ -578,6 +578,10 @@ impl ClaudeAdapter {
             }
         });
 
+        // ── Stdout & stderr drain signals so exit monitor never drops final output ──
+        let (stdout_done_tx, stdout_done_rx) = tokio::sync::oneshot::channel::<()>();
+        let (stderr_done_tx, stderr_done_rx) = tokio::sync::oneshot::channel::<()>();
+
         // ── Stdout reader loop ────────────────────────────────────────────────
         let event_tx_stdout = event_tx.clone();
         let stdout_task = tokio::spawn(async move {
@@ -592,6 +596,7 @@ impl ClaudeAdapter {
                     }
                 }
             }
+            let _ = stdout_done_tx.send(());
         });
 
         // ── Stderr reader loop ────────────────────────────────────────────────
@@ -609,18 +614,28 @@ impl ClaudeAdapter {
                         .await;
                 }
             }
+            let _ = stderr_done_tx.send(());
         });
 
         // ── Child process monitor task ────────────────────────────────────────
         let event_tx_wait = event_tx;
         let monitor_task = tokio::spawn(async move {
-            let status = tokio::select! {
-                res = child.wait() => res,
+            let (status, was_killed) = tokio::select! {
+                res = child.wait() => (res, false),
                 _ = kill_rx.changed() => {
                     let _ = child.start_kill();
-                    child.wait().await
+                    (child.wait().await, true)
                 }
             };
+            let drain_timeout = if was_killed {
+                Duration::from_millis(100)
+            } else {
+                Duration::from_secs(2)
+            };
+            let _ = tokio::time::timeout(drain_timeout, async {
+                let _ = tokio::join!(stdout_done_rx, stderr_done_rx);
+            })
+            .await;
             match status {
                 Ok(s) if s.success() => {
                     let _ = event_tx_wait
