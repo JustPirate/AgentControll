@@ -300,6 +300,8 @@ impl GenericPtyAdapter {
             Arc::new(Mutex::new(child));
         let child_cmd = child.clone();
         let child_guard = child.clone();
+        #[cfg(windows)]
+        let child_w = child.clone();
         debug!(
             "PTY spawned {} (pid={:?}, {} arg(s), cwd={:?}, 80x24, env overrides={:?})",
             config.program,
@@ -676,7 +678,6 @@ impl GenericPtyAdapter {
         #[cfg(windows)]
         let _exit_watcher = {
             let stop = watcher_stop.clone();
-            let child_w = child.clone();
             let master_w = master.clone();
             std::thread::spawn(move || {
                 while !stop.load(Ordering::Relaxed) {
