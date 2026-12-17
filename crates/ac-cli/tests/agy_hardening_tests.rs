@@ -56,37 +56,72 @@ exec sleep 30
 "#;
 
 #[cfg(windows)]
-const FAKE_AGY_CMD: &str =
-    "@echo off\r\nset \"AC_FAKE_ARGS=%*\"\r\npowershell -NoProfile -NonInteractive -ExecutionPolicy Bypass -File \"%~dp0fake-agy.ps1\"\r\n";
-
-#[cfg(windows)]
-const FAKE_AGY_PS1: &str = r#"$ErrorActionPreference = 'Stop'
-try {
-    $tok = Join-Path $env:HOME '.gemini\antigravity-cli\antigravity-oauth-token'
-    $marker = 'NONE'
-    if (Test-Path $tok) {
-        $m = [regex]::Match((Get-Content -Raw $tok), 'MARK_[A-Z]+')
-        if ($m.Success) { $marker = $m.Value }
-    }
-    $raw = [string]$env:AC_FAKE_ARGS
-    $parts = @()
-    if ($raw) {
-        foreach ($match in [regex]::Matches($raw, '"([^"]*)"|(\S+)')) {
-            if ($match.Groups[1].Success) { $parts += $match.Groups[1].Value }
-            else { $parts += $match.Groups[2].Value }
+const FAKE_AGY_RS: &str = r#"
+use std::io::Write;
+fn main() {
+    let home = std::env::var("HOME").unwrap_or_default();
+    let tok_path = std::path::Path::new(&home)
+        .join(".gemini")
+        .join("antigravity-cli")
+        .join("antigravity-oauth-token");
+    let tok = std::fs::read_to_string(tok_path).unwrap_or_default();
+    let marker = tok
+        .find("MARK_")
+        .map(|i| {
+            tok[i..]
+                .chars()
+                .take_while(|c| c.is_ascii_uppercase() || *c == '_')
+                .collect::<String>()
+        })
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "NONE".to_string());
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let args_str = args.iter().map(|a| format!("{a},")).collect::<String>();
+    let gemini = std::env::var("GEMINI_API_KEY").unwrap_or_else(|_| "unset".into());
+    let acct = std::env::var("AGENTCONTROL_ACCOUNT_ID").unwrap_or_default();
+    let agy_acct = std::env::var("ANTIGRAVITY_ACCOUNT_ID").unwrap_or_default();
+    let dbus = std::env::var("DBUS_SESSION_BUS_ADDRESS").unwrap_or_else(|_| "unset".into());
+    let pwd = std::env::current_dir()
+        .map(|p| p.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let line = format!(
+        "HOME={home} MARK={marker} ARGC={} GEMINI={gemini} ACCT={acct} AGY_ACCT={agy_acct} DBUS={dbus} ARGS={args_str} PWD={pwd}\n",
+        args.len()
+    );
+    if let Ok(log_path) = std::env::var("AC_TEST_LOG") {
+        if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(log_path) {
+            let _ = f.write_all(line.as_bytes());
         }
     }
-    $argsStr = if ($parts.Count -gt 0) { ($parts -join ',') + ',' } else { '' }
-    $gem = if ($env:GEMINI_API_KEY) { $env:GEMINI_API_KEY } else { 'unset' }
-    $db = if ($env:DBUS_SESSION_BUS_ADDRESS) { $env:DBUS_SESSION_BUS_ADDRESS } else { 'unset' }
-    $pwdPath = [System.IO.Path]::GetFullPath($PWD.Path)
-    $line = ('HOME={0} MARK={1} ARGC={2} GEMINI={3} ACCT={4} AGY_ACCT={5} DBUS={6} ARGS={7} PWD={8}' -f $env:HOME, $marker, $parts.Count, $gem, $env:AGENTCONTROL_ACCOUNT_ID, $env:ANTIGRAVITY_ACCOUNT_ID, $db, $argsStr, $pwdPath)
-    [System.IO.File]::AppendAllText($env:AC_TEST_LOG, $line + [Environment]::NewLine)
-} catch {
-    [System.IO.File]::AppendAllText($env:AC_TEST_LOG, ('ERR={0}' -f $_.Exception.Message) + [Environment]::NewLine)
+    std::thread::sleep(std::time::Duration::from_secs(30));
 }
-Start-Sleep -Seconds 30
 "#;
+
+#[cfg(windows)]
+fn compiled_fake_agy_exe() -> &'static PathBuf {
+    struct CompiledFakeAgy {
+        _dir: TempDir,
+        exe: PathBuf,
+    }
+    static COMPILED: std::sync::OnceLock<CompiledFakeAgy> = std::sync::OnceLock::new();
+    &COMPILED
+        .get_or_init(|| {
+            let dir = tempfile::tempdir().unwrap();
+            let src = dir.path().join("fake_agy.rs");
+            let exe = dir.path().join("fake-agy.exe");
+            std::fs::write(&src, FAKE_AGY_RS).unwrap();
+            let rustc = std::env::var_os("RUSTC").unwrap_or_else(|| "rustc".into());
+            let status = std::process::Command::new(rustc)
+                .arg(&src)
+                .arg("-o")
+                .arg(&exe)
+                .status()
+                .expect("failed to invoke rustc for Windows fake-agy test binary");
+            assert!(status.success(), "rustc failed to compile fake_agy.rs");
+            CompiledFakeAgy { _dir: dir, exe }
+        })
+        .exe
+}
 
 impl Env {
     fn new() -> Self {
@@ -107,9 +142,8 @@ impl Env {
 
         #[cfg(windows)]
         let bin = {
-            std::fs::write(tmp.path().join("fake-agy.ps1"), FAKE_AGY_PS1).unwrap();
-            let b = tmp.path().join("fake-agy.cmd");
-            std::fs::write(&b, FAKE_AGY_CMD).unwrap();
+            let b = tmp.path().join("fake-agy.exe");
+            std::fs::copy(compiled_fake_agy_exe(), &b).unwrap();
             b
         };
         #[cfg(not(windows))]
