@@ -452,6 +452,7 @@ impl GenericPtyAdapter {
         let dropped_for_guard = dropped_chunks.clone();
         #[cfg(windows)]
         let writer_dsr = writer.clone();
+        let child_reader = child.clone();
 
         let reader_thread = std::thread::spawn(move || {
             // Emitted initially on successful launch
@@ -640,7 +641,7 @@ impl GenericPtyAdapter {
             trace!("PTY reader: waiting for child process exit");
             let wait_res = loop {
                 let poll = {
-                    let mut guard = child.lock().unwrap_or_else(|e| e.into_inner());
+                    let mut guard = child_reader.lock().unwrap_or_else(|e| e.into_inner());
                     guard.try_wait()
                 };
                 match poll {
