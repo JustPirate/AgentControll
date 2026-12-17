@@ -11,11 +11,11 @@
 
 use std::{
     collections::{HashMap, HashSet},
-    ffi::CString,
     fs,
     path::{Path, PathBuf},
-    process::Stdio,
 };
+#[cfg(target_os = "linux")]
+use std::{ffi::CString, process::Stdio};
 
 use base64::Engine;
 use serde::{Deserialize, Serialize};
@@ -278,11 +278,7 @@ fn is_explicitly_excluded(
         .join(".gemini")
         .join("antigravity-cli")
         .join("antigravity-oauth-token");
-    if path_overlaps_any(candidate, &[host_agy_token]) {
-        return true;
-    }
-
-    false
+    path_overlaps_any(candidate, &[host_agy_token])
 }
 
 /// If `<ws>/.git` is a `gitdir:` pointer file (from `WorktreePerSession`), return
@@ -678,6 +674,7 @@ impl ResolvedSandboxPaths {
 
 // ── Backend Selection ─────────────────────────────────────────────────────────
 
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum SelectedBackend {
     Off,

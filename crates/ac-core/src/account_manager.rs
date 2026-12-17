@@ -231,10 +231,7 @@ impl AccountManager {
                         return false;
                     }
                 }
-                if !tag_filter.is_empty() && !tag_filter.iter().any(|t| a.tags.contains(t)) {
-                    return false;
-                }
-                true
+                tag_filter.is_empty() || tag_filter.iter().any(|t| a.tags.contains(t))
             })
             .collect()
     }

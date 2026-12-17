@@ -2,8 +2,10 @@
 
 use anyhow::Result;
 use sha2::{Digest, Sha256};
+#[cfg(unix)]
+use std::path::PathBuf;
 use std::{
-    path::{Path, PathBuf},
+    path::Path,
     pin::Pin,
     task::{Context, Poll},
 };
