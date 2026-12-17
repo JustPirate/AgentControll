@@ -430,13 +430,25 @@ fn test_7_handle_inaccessible_or_deleted_or_corrupted_conversations() {
 #[test]
 fn test_8_preserve_account_and_workspace_isolation() {
     // 1. Workspace URI parsing with percent-encoding and literal '+' preservation
-    let uri = "file:///home/user/my%20project%20dir";
+    #[cfg(unix)]
+    let (uri, expected_uri, plus_uri, expected_plus) = (
+        "file:///home/user/my%20project%20dir",
+        PathBuf::from("/home/user/my project dir"),
+        "file:///home/user/c%2B%2B_repo/src+main",
+        PathBuf::from("/home/user/c++_repo/src+main"),
+    );
+    #[cfg(windows)]
+    let (uri, expected_uri, plus_uri, expected_plus) = (
+        "file:///C:/Users/user/my%20project%20dir",
+        PathBuf::from("C:/Users/user/my project dir"),
+        "file:///C:/Users/user/c%2B%2B_repo/src+main",
+        PathBuf::from("C:/Users/user/c++_repo/src+main"),
+    );
     let decoded = parse_workspace_uri(uri).unwrap();
-    assert_eq!(decoded, PathBuf::from("/home/user/my project dir"));
+    assert_eq!(decoded, expected_uri);
 
-    let plus_uri = "file:///home/user/c%2B%2B_repo/src+main";
     let decoded_plus = parse_workspace_uri(plus_uri).unwrap();
-    assert_eq!(decoded_plus, PathBuf::from("/home/user/c++_repo/src+main"));
+    assert_eq!(decoded_plus, expected_plus);
 
     // 2. Invalid URI schemes rejected
     assert!(parse_workspace_uri("http://example.com").is_none());
@@ -1087,30 +1099,35 @@ fn test_17_wal_backup_fts_parents_brain_annotations_and_zero_credential_leakage(
     }
 
     // Verify all WAL frames survived Backup
-    let dst_conn = Connection::open(&dst_db).unwrap();
-    let count: i64 = dst_conn
-        .query_row("SELECT COUNT(*) FROM steps", [], |r| r.get(0))
-        .unwrap();
-    assert_eq!(count, 2);
+    {
+        let dst_conn = Connection::open(&dst_db).unwrap();
+        let count: i64 = dst_conn
+            .query_row("SELECT COUNT(*) FROM steps", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(count, 2);
+    }
 
     // Verify summaries, FTS5, and parents copied
-    let dst_sum = Connection::open(dst_agy.join("conversation_summaries.db")).unwrap();
-    let fts_count: i64 = dst_sum
-        .query_row(
-            "SELECT COUNT(*) FROM conversations_fts WHERE conversation_id = ?1",
-            [cid],
-            |r| r.get(0),
-        )
-        .unwrap();
-    assert_eq!(fts_count, 2);
-    let parent_id: String = dst_sum
-        .query_row(
-            "SELECT parent_id FROM conversation_parents WHERE conversation_id = ?1",
-            [cid],
-            |r| r.get(0),
-        )
-        .unwrap();
-    assert_eq!(parent_id, "parent-conv-000");
+    let dst_sum_path = dst_agy.join("conversation_summaries.db");
+    {
+        let dst_sum = Connection::open(&dst_sum_path).unwrap();
+        let fts_count: i64 = dst_sum
+            .query_row(
+                "SELECT COUNT(*) FROM conversations_fts WHERE conversation_id = ?1",
+                [cid],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(fts_count, 2);
+        let parent_id: String = dst_sum
+            .query_row(
+                "SELECT parent_id FROM conversation_parents WHERE conversation_id = ?1",
+                [cid],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(parent_id, "parent-conv-000");
+    }
 
     // Re-importing with overwrite=false reports already_present and does not duplicate FTS
     let res2 = import_conversation_to_profile(
@@ -1135,6 +1152,7 @@ fn test_17_wal_backup_fts_parents_brain_annotations_and_zero_credential_leakage(
     )
     .unwrap();
     assert!(!res3.already_present);
+    let dst_sum = Connection::open(&dst_sum_path).unwrap();
     let fts_count_after: i64 = dst_sum
         .query_row(
             "SELECT COUNT(*) FROM conversations_fts WHERE conversation_id = ?1",
