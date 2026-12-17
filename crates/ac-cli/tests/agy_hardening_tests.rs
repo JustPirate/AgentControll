@@ -56,9 +56,37 @@ exec sleep 30
 "#;
 
 #[cfg(windows)]
-const FAKE_AGY_CMD: &str = "@echo off\r\n\
-set \"AC_FAKE_ARGS=%*\"\r\n\
-powershell -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command \"$tok = Join-Path $env:HOME '.gemini\\antigravity-cli\\antigravity-oauth-token'; $marker = 'NONE'; if (Test-Path $tok) { $m = [regex]::Match((Get-Content -Raw $tok), 'MARK_[A-Z]+'); if ($m.Success) { $marker = $m.Value } }; $raw = [string]$env:AC_FAKE_ARGS; $parts = @(); if ($raw) { $parts = [regex]::Matches($raw, '\\\"([^\\\"]*)\\\"|(\\S+)') | ForEach-Object { if ($_.Groups[1].Success) { $_.Groups[1].Value } else { $_.Groups[2].Value } } }; $argsStr = if ($parts.Count -gt 0) { ($parts -join ',') + ',' } else { '' }; $gem = if ($env:GEMINI_API_KEY) { $env:GEMINI_API_KEY } else { 'unset' }; $db = if ($env:DBUS_SESSION_BUS_ADDRESS) { $env:DBUS_SESSION_BUS_ADDRESS } else { 'unset' }; $pwdPath = [System.IO.Path]::GetFullPath($PWD.Path); $line = ('HOME={0} MARK={1} ARGC={2} GEMINI={3} ACCT={4} AGY_ACCT={5} DBUS={6} ARGS={7} PWD={8}' -f $env:HOME, $marker, $parts.Count, $gem, $env:AGENTCONTROL_ACCOUNT_ID, $env:ANTIGRAVITY_ACCOUNT_ID, $db, $argsStr, $pwdPath); [System.IO.File]::AppendAllText($env:AC_TEST_LOG, $line + [Environment]::NewLine); Start-Sleep -Seconds 30\"\r\n";
+const FAKE_AGY_CMD: &str =
+    "@echo off\r\nset \"AC_FAKE_ARGS=%*\"\r\npowershell -NoProfile -NonInteractive -ExecutionPolicy Bypass -File \"%~dp0fake-agy.ps1\"\r\n";
+
+#[cfg(windows)]
+const FAKE_AGY_PS1: &str = r#"$ErrorActionPreference = 'Stop'
+try {
+    $tok = Join-Path $env:HOME '.gemini\antigravity-cli\antigravity-oauth-token'
+    $marker = 'NONE'
+    if (Test-Path $tok) {
+        $m = [regex]::Match((Get-Content -Raw $tok), 'MARK_[A-Z]+')
+        if ($m.Success) { $marker = $m.Value }
+    }
+    $raw = [string]$env:AC_FAKE_ARGS
+    $parts = @()
+    if ($raw) {
+        foreach ($match in [regex]::Matches($raw, '"([^"]*)"|(\S+)')) {
+            if ($match.Groups[1].Success) { $parts += $match.Groups[1].Value }
+            else { $parts += $match.Groups[2].Value }
+        }
+    }
+    $argsStr = if ($parts.Count -gt 0) { ($parts -join ',') + ',' } else { '' }
+    $gem = if ($env:GEMINI_API_KEY) { $env:GEMINI_API_KEY } else { 'unset' }
+    $db = if ($env:DBUS_SESSION_BUS_ADDRESS) { $env:DBUS_SESSION_BUS_ADDRESS } else { 'unset' }
+    $pwdPath = [System.IO.Path]::GetFullPath($PWD.Path)
+    $line = ('HOME={0} MARK={1} ARGC={2} GEMINI={3} ACCT={4} AGY_ACCT={5} DBUS={6} ARGS={7} PWD={8}' -f $env:HOME, $marker, $parts.Count, $gem, $env:AGENTCONTROL_ACCOUNT_ID, $env:ANTIGRAVITY_ACCOUNT_ID, $db, $argsStr, $pwdPath)
+    [System.IO.File]::AppendAllText($env:AC_TEST_LOG, $line + [Environment]::NewLine)
+} catch {
+    [System.IO.File]::AppendAllText($env:AC_TEST_LOG, ('ERR={0}' -f $_.Exception.Message) + [Environment]::NewLine)
+}
+Start-Sleep -Seconds 30
+"#;
 
 impl Env {
     fn new() -> Self {
@@ -79,6 +107,7 @@ impl Env {
 
         #[cfg(windows)]
         let bin = {
+            std::fs::write(tmp.path().join("fake-agy.ps1"), FAKE_AGY_PS1).unwrap();
             let b = tmp.path().join("fake-agy.cmd");
             std::fs::write(&b, FAKE_AGY_CMD).unwrap();
             b
