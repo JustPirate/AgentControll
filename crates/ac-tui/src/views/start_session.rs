@@ -22,6 +22,33 @@ fn centered(w: u16, h: u16, r: Rect) -> Rect {
     Rect::new(r.x + (r.width - w) / 2, r.y + (r.height - h) / 2, w, h)
 }
 
+fn truncate_left_to_width(s: &str, max_width: usize) -> String {
+    use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
+    if s.width() <= max_width {
+        return s.to_string();
+    }
+    if max_width == 0 {
+        return String::new();
+    }
+    if max_width == 1 {
+        return "…".into();
+    }
+    let budget = max_width - 1;
+    let mut width = 0usize;
+    let mut kept = Vec::new();
+    for ch in s.chars().rev() {
+        let w = ch.width().unwrap_or(0);
+        if width + w > budget {
+            break;
+        }
+        width += w;
+        kept.push(ch);
+    }
+    kept.reverse();
+    let tail: String = kept.into_iter().collect();
+    format!("…{tail}")
+}
+
 pub fn render(f: &mut Frame, app: &App, form: &StartSessionForm) {
     if f.area().width == 0 || f.area().height == 0 {
         return;
@@ -141,8 +168,13 @@ pub fn render(f: &mut Frame, app: &App, form: &StartSessionForm) {
     } else {
         ("  ✗ not a directory", Style::default().fg(Color::Red))
     };
+    let inner_width = area.width.saturating_sub(2) as usize;
+    let prefix = "   Resolved: ";
+    let mark_width = unicode_width::UnicodeWidthStr::width(mark);
+    let max_path_width = inner_width.saturating_sub(prefix.len() + mark_width);
+    let resolved_display = truncate_left_to_width(&resolved.display().to_string(), max_path_width);
     lines.push(Line::from(vec![
-        Span::styled(format!("   Resolved: {}", resolved.display()), dim),
+        Span::styled(format!("{prefix}{resolved_display}"), dim),
         Span::styled(mark, mark_style),
     ]));
     let dir_hint = if form.listing.is_some() {
