@@ -88,10 +88,16 @@ fn main() {
         "HOME={home} MARK={marker} ARGC={} GEMINI={gemini} ACCT={acct} AGY_ACCT={agy_acct} DBUS={dbus} ARGS={args_str} PWD={pwd}\n",
         args.len()
     );
-    if let Ok(log_path) = std::env::var("AC_TEST_LOG") {
-        if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(log_path) {
-            let _ = f.write_all(line.as_bytes());
-        }
+    match std::env::var("AC_TEST_LOG") {
+        Ok(log_path) => match std::fs::OpenOptions::new().create(true).append(true).open(&log_path) {
+            Ok(mut f) => {
+                if let Err(e) = f.write_all(line.as_bytes()) {
+                    eprintln!("FAKE_AGY_WRITE_ERR path={log_path:?} err={e}");
+                }
+            }
+            Err(e) => eprintln!("FAKE_AGY_OPEN_ERR path={log_path:?} err={e}"),
+        },
+        Err(e) => eprintln!("FAKE_AGY_ENV_ERR var=AC_TEST_LOG err={e}"),
     }
     std::thread::sleep(std::time::Duration::from_secs(30));
 }
@@ -326,7 +332,29 @@ async fn three_accounts_launch_with_their_own_isolated_credentials() {
         .with_account(aid.clone(), cref);
         handles.push((factory.create(ctx, tx).unwrap(), _rx));
         expected.push((aid, marker));
-        env.wait_for_lines(expected.len()).await;
+        let attempts = if cfg!(windows) { 200 } else { 100 };
+        let mut ready = false;
+        for _ in 0..attempts {
+            if env.log_lines().len() >= expected.len() {
+                ready = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(30)).await;
+        }
+        if !ready {
+            let mut evts = Vec::new();
+            let rx = &mut handles.last_mut().unwrap().1;
+            while let Ok(evt) = rx.try_recv() {
+                evts.push(format!("{evt:?}"));
+            }
+            panic!(
+                "fake agy did not start {} time(s); bin={:?}, log_env={:?}, log={:?}, rx_events={evts:?}",
+                expected.len(),
+                std::env::var("ANTIGRAVITY_BIN"),
+                std::env::var("AC_TEST_LOG"),
+                env.log_lines(),
+            );
+        }
     }
 
     let lines = env.log_lines();
