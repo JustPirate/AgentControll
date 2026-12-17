@@ -1927,6 +1927,7 @@ mod tests {
             parse_workspace_uri_str("file:///home/user/repo", true).as_deref(),
             Some("/home/user/repo")
         );
+        #[cfg(unix)]
         assert_eq!(
             parse_workspace_uri("file:///home/user/repo"),
             Some(PathBuf::from("/home/user/repo"))
@@ -1984,8 +1985,14 @@ mod tests {
         assert_eq!(convos.len(), 1);
         assert_eq!(convos[0].conversation_id, "c1");
 
-        // Direct DB path containing '?' and '#' must also open cleanly without SQLite URI error
-        let special_dir = dir.path().join("dir?with#chars");
+        // Direct DB path containing URI-reserved special characters must also open cleanly.
+        // (`?` is disallowed in Windows filenames, so test space + `#` across all OSes.)
+        let special_name = if cfg!(windows) {
+            "dir with#chars"
+        } else {
+            "dir?with#chars"
+        };
+        let special_dir = dir.path().join(special_name);
         std::fs::create_dir_all(&special_dir).unwrap();
         let special_db = special_dir.join("summaries.db");
         std::fs::copy(&good_db, &special_db).unwrap();

@@ -410,15 +410,19 @@ mod tests {
         assert!(ipc_endpoint_probe_exists(&endpoint));
 
         let server = tokio::spawn(async move {
-            for _ in 0..2 {
+            let mut echoed = 0usize;
+            while echoed < 2 {
                 let stream = listener.accept().await.unwrap();
                 let (r, mut w) = split_stream(stream);
                 let mut lines = BufReader::new(r).lines();
-                let line = lines.next_line().await.unwrap().unwrap();
-                w.write_all(format!("echo:{line}\n").as_bytes())
-                    .await
-                    .unwrap();
-                w.flush().await.unwrap();
+                // Ignore empty probe connections (e.g. from ipc_endpoint_probe_exists on Windows).
+                if let Some(line) = lines.next_line().await.unwrap() {
+                    w.write_all(format!("echo:{line}\n").as_bytes())
+                        .await
+                        .unwrap();
+                    w.flush().await.unwrap();
+                    echoed += 1;
+                }
             }
         });
 

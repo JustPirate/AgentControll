@@ -359,7 +359,7 @@ mod tests {
         #[cfg(unix)]
         let joined = "/usr/bin::/bin:/usr/local/bin:";
         #[cfg(windows)]
-        let joined = r"C:\Windows\System32;;C:\Program Files\Git\cmd;";
+        let joined = r"C:\Windows\System32;;C:\Program Files\Git\cmd;C:\Windows;";
 
         let parts = split_path_env(joined);
         assert_eq!(parts.len(), 3);

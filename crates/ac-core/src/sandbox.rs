@@ -1459,8 +1459,11 @@ mod tests {
             .ro_paths
             .iter()
             .any(|p| p.ends_with(".ssh") || p.ends_with(".aws") || p.ends_with(".gnupg")));
-        assert!(resolved.ro_paths.contains(&PathBuf::from("/dev")));
-        assert!(resolved.ro_paths.contains(&PathBuf::from("/proc")));
+        #[cfg(target_os = "linux")]
+        {
+            assert!(resolved.ro_paths.contains(&PathBuf::from("/dev")));
+            assert!(resolved.ro_paths.contains(&PathBuf::from("/proc")));
+        }
     }
 
     #[test]

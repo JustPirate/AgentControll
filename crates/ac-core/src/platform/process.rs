@@ -207,8 +207,22 @@ mod tests {
 
     #[test]
     fn signal_outcome_on_zero_and_spawned_child() {
-        assert_eq!(pause_process(0).unwrap(), ProcessSignalOutcome::NotFound);
-        assert_eq!(resume_process(0).unwrap(), ProcessSignalOutcome::NotFound);
+        #[cfg(unix)]
+        {
+            assert_eq!(pause_process(0).unwrap(), ProcessSignalOutcome::NotFound);
+            assert_eq!(resume_process(0).unwrap(), ProcessSignalOutcome::NotFound);
+        }
+        #[cfg(not(unix))]
+        {
+            assert!(matches!(
+                pause_process(0).unwrap(),
+                ProcessSignalOutcome::Unsupported(_)
+            ));
+            assert!(matches!(
+                resume_process(0).unwrap(),
+                ProcessSignalOutcome::Unsupported(_)
+            ));
+        }
         assert_eq!(
             terminate_process(0).unwrap(),
             ProcessSignalOutcome::NotFound

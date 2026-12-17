@@ -7,6 +7,8 @@
 use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::path::PathBuf;
+#[cfg(windows)]
+use std::sync::atomic::AtomicBool;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -312,12 +314,15 @@ impl GenericPtyAdapter {
             .context("cloning PTY reader")?;
         let writer = pair.master.take_writer().context("taking PTY writer")?;
         let writer = Arc::new(Mutex::new(writer));
-        let master = Arc::new(Mutex::new(pair.master));
+        let master: Arc<Mutex<Option<Box<dyn portable_pty::MasterPty + Send>>>> =
+            Arc::new(Mutex::new(Some(pair.master)));
 
         let (cmd_tx, mut cmd_rx) = mpsc::channel::<AgentCommand>(64);
         let event_tx_cmd = event_tx.clone();
         let writer_cmd = writer.clone();
         let master_cmd = master.clone();
+        #[cfg(windows)]
+        let master_for_guard = master.clone();
 
         // ── Command loop ──────────────────────────────────────────────────────
         let cmd_task = tokio::spawn(async move {
@@ -334,19 +339,21 @@ impl GenericPtyAdapter {
                         let m = master_cmd.clone();
                         let _ = tokio::task::spawn_blocking(move || {
                             if let Ok(lock) = m.lock() {
-                                let res = lock.resize(portable_pty::PtySize {
-                                    rows,
-                                    cols,
-                                    pixel_width: 0,
-                                    pixel_height: 0,
-                                });
-                                debug!(
-                                    "PTY resize (pid={:?}) to {}x{}: {:?}",
-                                    child_pid,
-                                    cols,
-                                    rows,
-                                    res.err()
-                                );
+                                if let Some(ref pty_master) = *lock {
+                                    let res = pty_master.resize(portable_pty::PtySize {
+                                        rows,
+                                        cols,
+                                        pixel_width: 0,
+                                        pixel_height: 0,
+                                    });
+                                    debug!(
+                                        "PTY resize (pid={:?}) to {}x{}: {:?}",
+                                        child_pid,
+                                        cols,
+                                        rows,
+                                        res.err()
+                                    );
+                                }
                             }
                         })
                         .await;
@@ -664,12 +671,41 @@ impl GenericPtyAdapter {
             }
         });
 
+        #[cfg(windows)]
+        let watcher_stop = Arc::new(AtomicBool::new(false));
+        #[cfg(windows)]
+        let _exit_watcher = {
+            let stop = watcher_stop.clone();
+            let child_w = child.clone();
+            let master_w = master.clone();
+            std::thread::spawn(move || {
+                while !stop.load(Ordering::Relaxed) {
+                    let exited = {
+                        let mut guard = child_w.lock().unwrap_or_else(|e| e.into_inner());
+                        matches!(guard.try_wait(), Ok(Some(_)) | Err(_))
+                    };
+                    if exited {
+                        // Give ConPTY a brief moment to flush remaining output before closing master.
+                        std::thread::sleep(Duration::from_millis(80));
+                        let taken = master_w.lock().ok().and_then(|mut m| m.take());
+                        drop(taken);
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(25));
+                }
+            })
+        };
+
         // Drop guard that kills child and terminates threads
         let drop_guard = Box::new(PtyDropGuard {
             child: child_guard,
             cmd_task_abort: cmd_task.abort_handle(),
             _reader_join: Some(reader_thread),
             _dropped_chunks: dropped_for_guard,
+            #[cfg(windows)]
+            watcher_stop,
+            #[cfg(windows)]
+            master: master_for_guard,
         });
 
         Ok(AdapterHandle::with_cmd_tx(drop_guard, cmd_tx))
@@ -681,6 +717,10 @@ struct PtyDropGuard {
     cmd_task_abort: tokio::task::AbortHandle,
     _reader_join: Option<std::thread::JoinHandle<()>>,
     _dropped_chunks: Arc<AtomicU64>,
+    #[cfg(windows)]
+    watcher_stop: Arc<AtomicBool>,
+    #[cfg(windows)]
+    master: Arc<Mutex<Option<Box<dyn portable_pty::MasterPty + Send>>>>,
 }
 
 impl Drop for PtyDropGuard {
@@ -692,9 +732,16 @@ impl Drop for PtyDropGuard {
                 dropped
             );
         }
+        #[cfg(windows)]
+        self.watcher_stop.store(true, Ordering::Relaxed);
         self.cmd_task_abort.abort();
         if let Ok(mut guard) = self.child.lock() {
             let _ = guard.kill();
+        }
+        #[cfg(windows)]
+        {
+            let taken = self.master.lock().ok().and_then(|mut m| m.take());
+            drop(taken);
         }
     }
 }
@@ -757,7 +804,12 @@ mod tests {
         let mut got_completed = false;
 
         let start = std::time::Instant::now();
-        while start.elapsed() < Duration::from_secs(3) {
+        let timeout = if cfg!(windows) {
+            Duration::from_secs(8)
+        } else {
+            Duration::from_secs(3)
+        };
+        while start.elapsed() < timeout {
             if let Ok(Some(evt)) = tokio::time::timeout(Duration::from_millis(200), rx.recv()).await
             {
                 match evt {
@@ -819,7 +871,12 @@ mod tests {
 
         let mut got_crashed = false;
         let start = std::time::Instant::now();
-        while start.elapsed() < Duration::from_secs(3) {
+        let timeout = if cfg!(windows) {
+            Duration::from_secs(8)
+        } else {
+            Duration::from_secs(3)
+        };
+        while start.elapsed() < timeout {
             if let Ok(Some(AdapterEvent::Crashed { exit_code, .. })) =
                 tokio::time::timeout(Duration::from_millis(200), rx.recv()).await
             {
