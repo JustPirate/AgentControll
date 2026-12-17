@@ -582,10 +582,11 @@ async fn test_resume_crashed_session() {
 async fn test_resume_preserves_launch_and_workspace() {
     let store = EventStore::open_in_memory().unwrap();
     let (mgr, mut rx) = make_manager(store);
+    let work_dir = std::env::temp_dir().to_string_lossy().into_owned();
 
     let launch = ac_core::agy_launch::AgyLaunchOptions {
         model: Some("custom-model".into()),
-        working_dir: Some("/tmp".into()),
+        working_dir: Some(work_dir.clone()),
         ..Default::default()
     };
 
@@ -628,6 +629,6 @@ async fn test_resume_preserves_launch_and_workspace() {
     );
     assert_eq!(
         resumed.launch.as_ref().unwrap().working_dir.as_deref(),
-        Some("/tmp")
+        Some(work_dir.as_str())
     );
 }

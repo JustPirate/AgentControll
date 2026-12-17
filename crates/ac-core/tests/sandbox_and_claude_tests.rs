@@ -188,28 +188,34 @@ fn clean_output_for_match(raw: &str) -> String {
     out
 }
 
-fn contains_path(haystack: &str, expected: &Path) -> bool {
-    let clean = clean_output_for_match(haystack);
-    let forward = expected.to_string_lossy().replace('\\', "/");
-    if clean.contains(&forward) {
+#[cfg(windows)]
+fn contains_windows_path(clean: &str, forward: &str) -> bool {
+    let clean_lower = clean.to_ascii_lowercase();
+    let fwd_lower = forward.to_ascii_lowercase();
+    if clean_lower.contains(&fwd_lower) {
         return true;
     }
-    #[cfg(windows)]
-    {
-        let clean_lower = clean.to_ascii_lowercase();
-        let fwd_lower = forward.to_ascii_lowercase();
-        if clean_lower.contains(&fwd_lower) {
+    let b = fwd_lower.as_bytes();
+    if b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b':' {
+        let msys = format!("/{}{}", b[0] as char, &fwd_lower[2..]);
+        if clean_lower.contains(&msys) {
             return true;
-        }
-        let b = fwd_lower.as_bytes();
-        if b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b':' {
-            let msys = format!("/{}{}", b[0] as char, &fwd_lower[2..]);
-            if clean_lower.contains(&msys) {
-                return true;
-            }
         }
     }
     false
+}
+
+fn contains_path(haystack: &str, expected: &Path) -> bool {
+    let clean = clean_output_for_match(haystack);
+    let forward = expected.to_string_lossy().replace('\\', "/");
+    #[cfg(windows)]
+    {
+        clean.contains(&forward) || contains_windows_path(&clean, &forward)
+    }
+    #[cfg(not(windows))]
+    {
+        clean.contains(&forward)
+    }
 }
 
 #[tokio::test]
