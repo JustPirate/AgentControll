@@ -243,6 +243,7 @@ async fn test_doctor_detects_missing_profile_and_missing_credential() {
     };
 
     let doctor = Doctor::new(opts);
+    #[cfg_attr(not(unix), allow(unused_variables))]
     let (report, _) = doctor.execute().await;
 
     // Must have fail status for missing profile and credential
@@ -285,6 +286,7 @@ async fn test_doctor_detects_malformed_database() {
     };
 
     let doctor = Doctor::new(opts);
+    #[cfg_attr(not(unix), allow(unused_variables))]
     let (report, _) = doctor.execute().await;
 
     let db_check = report
@@ -323,6 +325,7 @@ async fn test_doctor_detects_old_agy_wrapper() {
     };
 
     let doctor = Doctor::new(opts);
+    #[cfg_attr(not(unix), allow(unused_variables))]
     let (report, _) = doctor.execute().await;
 
     let agy_check = report.checks.iter().find(|c| c.id == "agy.binary").unwrap();
@@ -347,6 +350,7 @@ async fn test_doctor_detects_missing_agy() {
     };
 
     let doctor = Doctor::new(opts);
+    #[cfg_attr(not(unix), allow(unused_variables))]
     let (report, _) = doctor.execute().await;
 
     let agy_check = report.checks.iter().find(|c| c.id == "agy.binary").unwrap();
@@ -369,6 +373,7 @@ async fn test_doctor_keyring_isolation_check() {
     };
 
     let doctor = Doctor::new(opts);
+    #[cfg_attr(not(unix), allow(unused_variables))]
     let (report, _) = doctor.execute().await;
 
     #[cfg(unix)]

@@ -1318,8 +1318,8 @@ impl TerminalBuffer {
         }
         let start = self.cursor_row.saturating_sub(2);
         let end = (self.cursor_row + 20).min(self.lines.len());
-        for r in start..end {
-            let s = self.lines[r].to_plain_string();
+        for line in &self.lines[start..end] {
+            let s = line.to_plain_string();
             if s.contains("esc to cancel")
                 || (s.contains("Navigate") && (s.contains("Select") || s.contains("Complete")))
             {
@@ -2158,8 +2158,8 @@ impl TerminalBuffer {
                     2 | 3 => (0, rows),
                     _ => return,
                 };
-                for r in lines_from..lines_to {
-                    self.lines[r].erase(0, cols, &blank);
+                for line in &mut self.lines[lines_from..lines_to] {
+                    line.erase(0, cols, &blank);
                 }
             }
             'A' | 'F' => {
