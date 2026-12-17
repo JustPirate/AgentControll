@@ -1669,8 +1669,10 @@ async fn login_link_completes_from_a_pasted_redirect_after_rejecting_forgeries()
     );
     let sent = captured.lock().unwrap().clone();
     assert!(
-        sent.contains("code=4%2F0GOOD") && !sent.contains("0X"),
-        "only the valid code is exchanged"
+        sent.contains("code=4%2F0GOOD")
+            && !sent.contains("code=4%2F0X")
+            && !sent.contains("FORGED"),
+        "only the valid code is exchanged: {sent}"
     );
 
     // One-time: the login is finished; the listener closes once it is dropped.
