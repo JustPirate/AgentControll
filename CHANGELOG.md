@@ -4,6 +4,29 @@ All notable changes to AgentControll are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.1.0] - 2026-12-17
+
+### Added
+- **Guided Onboarding Wizard (`ac init` / `agentcontroll init`)**: Interactive and `--non-interactive` setup that detects installed agent CLIs (`agy`, `claude`) and Linux sandboxing capabilities (`bwrap`, Landlock), initializes `config.toml`, `settings.json`, and starter `presets.json` before starting the daemon, and optionally registers a workspace project and account.
+- **Reusable Session Presets (`ac preset` & TUI `Shift+P`)**: Create, inspect, remove, and launch named presets (`preset.list`, `preset.get`, `preset.create`, `preset.upsert`, `preset.remove`, `session.run`) bundling agent type, account/tags, project, working directory, model, execution/permission modes, kernel sandbox policy, and system instructions.
+- **Claude Code Multi-Account Profile Isolation (`ADR-014`)**: Isolated per-account profiles (`~/.config/agentcontrol/profiles/<id>/` / `%APPDATA%\agentcontrol\profiles\<id>\`) using `CLAUDE_CONFIG_DIR` and `HOME` redirection, ambient auth stripping (`ANTHROPIC_API_KEY`, `ANTHROPIC_AUTH_TOKEN`, `CLAUDE_CODE_OAUTH_TOKEN`, `CLAUDE_CONFIG_DIR`), and `ac login --provider claude` / `ac account add-claude` support (OAuth profile, `--api-key-env`, `--api-key-stdin`).
+- **Kernel-Enforced Sandboxing (`[sandbox]`)**: Host filesystem and network sandboxing on Linux via `bubblewrap` (`bwrap`) and Linux Landlock LSM (`--internal-landlock-exec` PTY helper and `pre_exec` hooks), configurable globally in `config.toml` and per preset.
+- **Desktop Notifications & Signed Webhooks (`[notifications]` / `ac notify`)**: Background alert dispatcher for `human_intervention_required`, `session_crashed`, and `quota_exhausted` events with per-target cooldown deduplication, OS-native notifications (`notify-send`, `osascript`, Windows Toast), HMAC-SHA256 signed webhooks (`generic_json`, `slack`, `discord`), and `ac notify test`.
+- **Localhost Web Companion (`ac web`)**: Embedded HTTP/WebSocket dashboard on `127.0.0.1:4243` (`web_enabled`, `web_bind_addr`) providing `/api/health`, `/api/overview`, `/api/diff`, token-protected `/api/rpc`, and `/ws`.
+- **Native Windows Support (`x86_64-pc-windows-msvc`)**: Cross-platform `platform/` abstraction using Windows Named Pipes (`\\.\pipe\agentcontroll`), native `install.ps1` PowerShell installer, WiX `.msi` installer, `.zip` release archives, and `npx agentcontroll` support.
+- **Conversation Inspection & Cross-Profile Copy**: Added `ac conversation list [--account]`, `ac conversation show <CID> [--account] [--limit]`, `ac conversation copy <CID> [--from] --to [--overwrite]`, and `--from-account` on `ac session create` / `ac session run`.
+- **Daemon CLI Flags**: Added `--help`, `--version`, `--config <PATH>`, and `--socket <PATH>` to `agentcontrold`.
+
+### Changed
+- **Global CLI Flags & Config Resolution**: Marked `--socket`, `--json`, and `--plain` (`-p`) as global flags across all `ac` subcommands, added formatted table and `--plain` output for `ac events query` and `ac project workspaces`, and resolved `AC_CONFIG` / `config.toml` cleanly via `Config::load_if_exists`.
+- **Strict Installer & npm Checksum Verification**: Updated `install.sh` (`vijaygovindBiju/AgentControll`) and `packages/agent-control/lib/downloader.js` to require `SHA256SUMS` and verify archive SHA256 checksums before extraction (fail-closed).
+
+### Fixed
+- **Doctor & IPC Protocol Accuracy**: Fixed `ac doctor` daemon probe to use Control API v1 (`daemon.status`) and aligned `agy` credential checks with v2 schema validation; replaced silent fallbacks in `project.register`, `interaction.reply`, `policy.*`, and `session.*` with explicit `ValidationError` and `classify_error` codes.
+- **Session Pause Propagation & Event Streaming**: Propagated `AgentCommand::Pause` to live adapters in `SessionManager::cmd_pause`, forwarded `NotificationConfig` to `WsServer`, expanded tilde working directories in CLI and Web Companion diff routes, and fixed `DaemonClient::subscribe_events` envelope unwrapping.
+- **TUI Reliability**: Fixed Claude account creation and `pty` routing in TUI modals, preserved `AddAccount` inputs on validation errors, fixed `Tab::Agents` launch targeting, wired `CommandPalette` Copy Session ID to the system clipboard, and fixed event stream reconnection in the TUI event loop.
+- **Security, Hardening & CI Audit**: Resolved all 47 audited issues ([BUG_AUDIT_README.md](docs/BUG_AUDIT_README.md)), including daemon IPC/WebSocket/Web auth hardening, sandbox path traversal guards, SQLite busy-timeout/verification resilience, PTY UTF-8 & alternate-screen buffer fixes, installer/npm download atomicity, test-env isolation, and zero-warning `clippy`/`rustfmt` CI enforcement.
+
 ## [1.0.13] - 2026-11-17
 
 ### Fixed
@@ -139,7 +162,7 @@ Initial production-ready release of AgentControll — the multi-account supervis
 - Robustness and fuzz test suite verifying wire parsers against deeply nested JSON (500 levels), 2MB oversized payloads, malformed NDJSON, ANSI escapes, and ReDoS attacks.
 - High-throughput batch ingestion (`EventStore::append_batch`) yielding >72,000 events/second.
 - Performance benchmark demonstrating recovery of 10,000 sessions from 100,000 events in ~808 milliseconds (beating the < 5.0-second threshold).
-- Diagnostic integrity and replay CLI subcommands (`ac event verify` and `ac event replay`).
+- Diagnostic integrity and replay CLI subcommands (`ac events verify` and `ac events replay`).
 
 #### User Experience Layer & Multi-Account UX
 - Two-layer CLI architecture: `agentcontroll` and `agy` for normal developers, `ac` for power-user scripting and automation.

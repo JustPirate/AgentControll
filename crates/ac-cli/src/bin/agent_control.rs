@@ -26,6 +26,8 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Commands {
+    /// Guided onboarding wizard to initialize AgentControll configuration, presets, and projects.
+    Init(ac_cli::init::InitArgs),
     /// Diagnose AgentControll installation, configuration, Antigravity integration, accounts, profiles, and sessions.
     Doctor(DoctorArgs),
 }
@@ -44,11 +46,12 @@ pub struct DoctorArgs {
 #[tokio::main]
 async fn main() -> Result<()> {
     let cli = Cli::parse();
-    let socket = cli.socket.unwrap_or_else(|| {
-        std::env::var("AC_SOCKET")
-            .map(PathBuf::from)
-            .unwrap_or_else(|_| ac_core::config::Config::default().socket_path)
-    });
+    let socket = ac_cli::client::resolve_socket_path(cli.socket)?;
+
+    if let Some(Commands::Init(args)) = cli.command {
+        ac_cli::init::run_init_wizard(args, socket).await?;
+        return Ok(());
+    }
 
     if let Some(Commands::Doctor(args)) = cli.command {
         let code = ac_cli::doctor::run_doctor(ac_core::doctor::DoctorOpts {

@@ -30,10 +30,7 @@ pub struct InteractionStore {
 
 impl InteractionStore {
     pub fn open(path: &Path) -> Result<Self> {
-        if let Some(p) = path.parent() {
-            std::fs::create_dir_all(p)?;
-        }
-        let conn = Connection::open(path)?;
+        let conn = crate::open_sqlite_connection(path)?;
         let s = Self { conn };
         s.init_schema()?;
         Ok(s)
@@ -90,13 +87,13 @@ impl InteractionStore {
                 interaction
                     .tool_args
                     .as_ref()
-                    .map(|v| serde_json::to_string(v))
+                    .map(serde_json::to_string)
                     .transpose()?,
                 interaction.policy_id.as_ref().map(|p| &p.0),
                 interaction
                     .decision
                     .as_ref()
-                    .map(|d| serde_json::to_string(d))
+                    .map(serde_json::to_string)
                     .transpose()?,
                 interaction.response,
                 interaction.resolved_by,
@@ -108,25 +105,19 @@ impl InteractionStore {
     }
 
     pub fn update(&self, interaction: &Interaction) -> Result<()> {
-        self.conn.execute(
-            "UPDATE interactions SET
-             state = ?2, policy_id = ?3, decision = ?4, response = ?5,
-             resolved_by = ?6, resolved_at = ?7
-             WHERE id = ?1",
-            params![
-                interaction.id.0,
-                serde_json::to_string(&interaction.state)?,
-                interaction.policy_id.as_ref().map(|p| &p.0),
-                interaction
-                    .decision
-                    .as_ref()
-                    .map(|d| serde_json::to_string(d))
-                    .transpose()?,
-                interaction.response,
-                interaction.resolved_by,
-                interaction.resolved_at.map(|t| t.to_rfc3339()),
-            ],
-        )?;
+        update_on_conn(&self.conn, interaction)
+    }
+
+    /// Persist a batch of interaction updates atomically in one transaction.
+    pub fn update_many(&mut self, items: &[Interaction]) -> Result<()> {
+        if items.is_empty() {
+            return Ok(());
+        }
+        let tx = self.conn.transaction()?;
+        for item in items {
+            update_on_conn(&tx, item)?;
+        }
+        tx.commit()?;
         Ok(())
     }
 
@@ -141,6 +132,29 @@ impl InteractionStore {
             .collect::<Result<Vec<_>, _>>()?;
         Ok(rows)
     }
+}
+
+fn update_on_conn(conn: &Connection, interaction: &Interaction) -> Result<()> {
+    conn.execute(
+        "UPDATE interactions SET
+         state = ?2, policy_id = ?3, decision = ?4, response = ?5,
+         resolved_by = ?6, resolved_at = ?7
+         WHERE id = ?1",
+        params![
+            interaction.id.0,
+            serde_json::to_string(&interaction.state)?,
+            interaction.policy_id.as_ref().map(|p| &p.0),
+            interaction
+                .decision
+                .as_ref()
+                .map(serde_json::to_string)
+                .transpose()?,
+            interaction.response,
+            interaction.resolved_by,
+            interaction.resolved_at.map(|t| t.to_rfc3339()),
+        ],
+    )?;
+    Ok(())
 }
 
 fn row_to_interaction(row: &rusqlite::Row<'_>) -> rusqlite::Result<Interaction> {
@@ -273,7 +287,7 @@ impl InteractionHub {
                 true
             })
             .collect();
-        list.sort_by(|a, b| a.created_at.cmp(&b.created_at));
+        list.sort_by_key(|a| a.created_at);
         list
     }
 
@@ -436,57 +450,60 @@ impl InteractionHub {
         response: Option<String>,
         actor: Option<String>,
     ) -> Result<HumanResolutionResult> {
-        let (session_id, kind) = {
-            let interaction = self
-                .interactions
-                .get_mut(&interaction_id.0)
-                .ok_or_else(|| anyhow::anyhow!("Interaction not found: {}", interaction_id))?;
+        let mut updated = self
+            .interactions
+            .get(&interaction_id.0)
+            .ok_or_else(|| anyhow::anyhow!("Interaction not found: {}", interaction_id))?
+            .clone();
 
-            if interaction.state != InteractionState::Pending {
-                bail!(
-                    "Cannot reply to interaction {} in state {}",
-                    interaction_id,
-                    interaction.state
-                );
+        if updated.state != InteractionState::Pending {
+            bail!(
+                "Cannot reply to interaction {} in state {}",
+                interaction_id,
+                updated.state
+            );
+        }
+
+        let human_actor = actor.unwrap_or_else(|| "human".into());
+        let now = Utc::now();
+
+        updated.state = InteractionState::HumanResolved;
+        updated.resolved_by = Some(human_actor);
+        updated.resolved_at = Some(now);
+        updated.response = response.clone();
+
+        match updated.kind {
+            InteractionKind::ApprovalRequest => {
+                let Some(d) =
+                    decision.filter(|d| matches!(d, PolicyDecision::Allow | PolicyDecision::Deny))
+                else {
+                    bail!(
+                        "ValidationError: approval request requires an explicit decision (allow or deny)"
+                    );
+                };
+                updated.decision = Some(d);
             }
+            InteractionKind::Question => {
+                updated.decision = Some(PolicyDecision::Allow);
+            }
+        }
 
-            let human_actor = actor.unwrap_or_else(|| "human".into());
-            let now = Utc::now();
+        // Persist to SQLite BEFORE updating in-memory state.
+        self.store.update(&updated)?;
 
-            interaction.state = InteractionState::HumanResolved;
-            interaction.resolved_by = Some(human_actor.clone());
-            interaction.resolved_at = Some(now);
-            interaction.response = response.clone();
-
-            let decided = match interaction.kind {
-                InteractionKind::ApprovalRequest => {
-                    let d = decision.unwrap_or(PolicyDecision::Allow);
-                    interaction.decision = Some(d.clone());
-                    d
-                }
-                InteractionKind::Question => {
-                    interaction.decision = Some(PolicyDecision::Allow);
-                    PolicyDecision::Allow
-                }
-            };
-
-            let _ = decided; // stored in interaction
-            (interaction.session_id.clone(), interaction.kind.clone())
-        };
-
-        let interaction = self.interactions.get(&interaction_id.0).unwrap().clone();
-        self.store.update(&interaction)?;
+        let session_id = updated.session_id.clone();
+        let kind = updated.kind.clone();
 
         // Audit entry
-        let action_str = match &interaction.decision {
+        let action_str = match &updated.decision {
             Some(PolicyDecision::Allow) => "allow",
             Some(PolicyDecision::Deny) => "deny",
             _ => "reply",
         };
         let audit = AuditEntry::new(
-            Some(interaction.id.clone()),
+            Some(updated.id.clone()),
             Some(session_id),
-            interaction
+            updated
                 .resolved_by
                 .clone()
                 .unwrap_or_else(|| "human".into()),
@@ -495,10 +512,13 @@ impl InteractionHub {
         );
         self.policy_engine.record_audit(&audit)?;
 
+        self.interactions
+            .insert(interaction_id.0.clone(), updated.clone());
+
         // Build corresponding AgentCommand to send to the adapter
         let command = match kind {
             InteractionKind::ApprovalRequest => {
-                let allow = interaction.decision == Some(PolicyDecision::Allow);
+                let allow = updated.decision == Some(PolicyDecision::Allow);
                 Some(AgentCommand::Respond {
                     allow,
                     response: response.or_else(|| {
@@ -518,44 +538,42 @@ impl InteractionHub {
 
         info!(
             "Interaction {} resolved by human: {:?}",
-            interaction.id, interaction.decision
+            updated.id, updated.decision
         );
         Ok(HumanResolutionResult {
-            interaction,
+            interaction: updated,
             command,
         })
     }
 
     /// Dismiss a pending interaction.
     pub fn dismiss(&mut self, interaction_id: &Id, actor: Option<String>) -> Result<Interaction> {
-        let session_id = {
-            let interaction = self
-                .interactions
-                .get_mut(&interaction_id.0)
-                .ok_or_else(|| anyhow::anyhow!("Interaction not found: {}", interaction_id))?;
+        let mut updated = self
+            .interactions
+            .get(&interaction_id.0)
+            .ok_or_else(|| anyhow::anyhow!("Interaction not found: {}", interaction_id))?
+            .clone();
 
-            if interaction.state != InteractionState::Pending {
-                bail!(
-                    "Cannot dismiss interaction {} in state {}",
-                    interaction_id,
-                    interaction.state
-                );
-            }
+        if updated.state != InteractionState::Pending {
+            bail!(
+                "Cannot dismiss interaction {} in state {}",
+                interaction_id,
+                updated.state
+            );
+        }
 
-            let human_actor = actor.unwrap_or_else(|| "human".into());
-            interaction.state = InteractionState::Dismissed;
-            interaction.resolved_by = Some(human_actor);
-            interaction.resolved_at = Some(Utc::now());
-            interaction.session_id.clone()
-        };
+        let human_actor = actor.unwrap_or_else(|| "human".into());
+        updated.state = InteractionState::Dismissed;
+        updated.resolved_by = Some(human_actor);
+        updated.resolved_at = Some(Utc::now());
 
-        let interaction = self.interactions.get(&interaction_id.0).unwrap().clone();
-        self.store.update(&interaction)?;
+        // Persist to SQLite BEFORE updating in-memory state.
+        self.store.update(&updated)?;
 
         let audit = AuditEntry::new(
-            Some(interaction.id.clone()),
-            Some(session_id),
-            interaction
+            Some(updated.id.clone()),
+            Some(updated.session_id.clone()),
+            updated
                 .resolved_by
                 .clone()
                 .unwrap_or_else(|| "human".into()),
@@ -564,28 +582,34 @@ impl InteractionHub {
         );
         self.policy_engine.record_audit(&audit)?;
 
-        info!("Interaction {} dismissed", interaction.id);
-        Ok(interaction)
+        self.interactions
+            .insert(interaction_id.0.clone(), updated.clone());
+
+        info!("Interaction {} dismissed", updated.id);
+        Ok(updated)
     }
 
     /// Expire all pending interactions for a session when the session terminates or stops.
     pub fn expire_session_interactions(&mut self, session_id: &Id) -> Result<Vec<Interaction>> {
         let now = Utc::now();
-        let mut expired = Vec::new();
+        let mut candidates = Vec::new();
 
-        for interaction in self.interactions.values_mut() {
+        for interaction in self.interactions.values() {
             if &interaction.session_id == session_id
                 && interaction.state == InteractionState::Pending
             {
-                interaction.state = InteractionState::Expired;
-                interaction.resolved_by = Some("system".into());
-                interaction.resolved_at = Some(now);
-                expired.push(interaction.clone());
+                let mut expired = interaction.clone();
+                expired.state = InteractionState::Expired;
+                expired.resolved_by = Some("system".into());
+                expired.resolved_at = Some(now);
+                candidates.push(expired);
             }
         }
 
-        for item in &expired {
-            self.store.update(item)?;
+        // Persist all updates atomically in one transaction BEFORE updating in-memory state.
+        self.store.update_many(&candidates)?;
+
+        for item in &candidates {
             let audit = AuditEntry::new(
                 Some(item.id.clone()),
                 Some(session_id.clone()),
@@ -594,9 +618,10 @@ impl InteractionHub {
                 Some("Session terminated with unresolved interaction".into()),
             );
             self.policy_engine.record_audit(&audit)?;
+            self.interactions.insert(item.id.0.clone(), item.clone());
         }
 
-        Ok(expired)
+        Ok(candidates)
     }
 }
 
@@ -609,6 +634,11 @@ pub struct InteractionHubHandle(pub Arc<Mutex<InteractionHub>>);
 impl InteractionHubHandle {
     pub fn new(hub: InteractionHub) -> Self {
         Self(Arc::new(Mutex::new(hub)))
+    }
+
+    /// Acquire the inner mutex, recovering if a prior holder panicked.
+    pub fn lock(&self) -> std::sync::MutexGuard<'_, InteractionHub> {
+        crate::lock_or_recover(&self.0, "InteractionHub")
     }
 }
 
@@ -895,5 +925,79 @@ mod tests {
             assert_eq!(loaded.prompt, "Persist me");
             assert_eq!(loaded.state, InteractionState::Pending);
         }
+    }
+
+    #[test]
+    fn handle_lock_recovers_after_poison() {
+        let handle = InteractionHubHandle::new(make_hub());
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _g = handle.0.lock().unwrap();
+            panic!("simulated interaction hub panic");
+        }));
+        assert!(handle.lock().list_pending(None).is_empty());
+    }
+
+    #[test]
+    fn store_update_failure_preserves_pending_in_memory_state() {
+        let mut hub = make_hub();
+        let sid = Id::new();
+        let id = match hub.submit_question(sid.clone(), "Q1?".into()).unwrap() {
+            InteractionSubmissionResult::Escalated { interaction } => interaction.id,
+            _ => panic!("Expected Escalated"),
+        };
+
+        // Inject a SQLite trigger that forces all UPDATEs on interactions to fail
+        hub.store
+            .conn
+            .execute_batch(
+                "CREATE TRIGGER fail_update BEFORE UPDATE ON interactions
+                 BEGIN SELECT RAISE(ABORT, 'simulated db write failure'); END;",
+            )
+            .unwrap();
+
+        assert!(hub.reply(&id, None, Some("ans".into()), None).is_err());
+        assert_eq!(hub.get(&id).unwrap().state, InteractionState::Pending);
+
+        assert!(hub.dismiss(&id, None).is_err());
+        assert_eq!(hub.get(&id).unwrap().state, InteractionState::Pending);
+
+        assert!(hub.expire_session_interactions(&sid).is_err());
+        assert_eq!(hub.get(&id).unwrap().state, InteractionState::Pending);
+
+        // Once DB recovers, retrying succeeds cleanly
+        hub.store
+            .conn
+            .execute_batch("DROP TRIGGER fail_update;")
+            .unwrap();
+        let res = hub.reply(&id, None, Some("ans".into()), None).unwrap();
+        assert_eq!(res.interaction.state, InteractionState::HumanResolved);
+    }
+
+    #[test]
+    fn approval_reply_requires_explicit_allow_or_deny_decision() {
+        let mut hub = make_hub();
+        let sid = Id::new();
+        let id = match hub
+            .submit_approval_request(sid, "rm -rf /".into(), None, "Run rm?".into(), None, None)
+            .unwrap()
+        {
+            InteractionSubmissionResult::Escalated { interaction } => interaction.id,
+            _ => panic!("Expected Escalated"),
+        };
+
+        let missing = hub.reply(&id, None, None, None).unwrap_err();
+        assert!(missing.to_string().contains("ValidationError"));
+        assert_eq!(hub.get(&id).unwrap().state, InteractionState::Pending);
+
+        let ambiguous = hub
+            .reply(&id, Some(PolicyDecision::RequireHuman), None, None)
+            .unwrap_err();
+        assert!(ambiguous.to_string().contains("ValidationError"));
+        assert_eq!(hub.get(&id).unwrap().state, InteractionState::Pending);
+
+        let denied = hub
+            .reply(&id, Some(PolicyDecision::Deny), None, None)
+            .unwrap();
+        assert_eq!(denied.interaction.decision, Some(PolicyDecision::Deny));
     }
 }

@@ -404,17 +404,17 @@ impl SubscriptionFilter {
             }
         }
         if let Some(expected_aid) = &self.account_id {
-            let aid_in_payload = event
-                .payload
-                .get("account_id")
-                .and_then(|v| v.as_str())
-                .or_else(|| {
-                    event
-                        .payload
-                        .get("target_account_id")
-                        .and_then(|v| v.as_str())
-                });
-            if aid_in_payload != Some(&expected_aid.0) {
+            const ACCOUNT_ID_KEYS: [&str; 5] = [
+                "account_id",
+                "target_account_id",
+                "old_account_id",
+                "new_account_id",
+                "previous_account_id",
+            ];
+            let matched = ACCOUNT_ID_KEYS
+                .iter()
+                .any(|k| event.payload.get(*k).and_then(|v| v.as_str()) == Some(&expected_aid.0));
+            if !matched {
                 return false;
             }
         }
@@ -618,6 +618,9 @@ pub enum AdapterEvent {
     },
     RateLimitSignal {
         back_off_secs: Option<u64>,
+    },
+    QuotaExhausted {
+        reason: Option<String>,
     },
     Paused,
     Resumed,
@@ -1175,5 +1178,52 @@ impl AuditEntry {
             rationale,
             timestamp: Utc::now(),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn subscription_filter_matches_account_switch_and_metadata_fields() {
+        let old_aid = Id::from("acct-old");
+        let new_aid = Id::from("acct-new");
+        let other_aid = Id::from("acct-other");
+        let pid = Id::from("proj-1");
+
+        let switch_ev = AgentEvent::new(
+            EventKind::AccountSwitchCompleted,
+            Some(Id::from("s1")),
+            json!({
+                "project_id": pid.0,
+                "old_account_id": old_aid.0,
+                "new_account_id": new_aid.0,
+            }),
+            "system",
+        );
+
+        let f_old = SubscriptionFilter {
+            account_id: Some(old_aid),
+            ..Default::default()
+        };
+        let f_new = SubscriptionFilter {
+            account_id: Some(new_aid),
+            ..Default::default()
+        };
+        let f_other = SubscriptionFilter {
+            account_id: Some(other_aid),
+            ..Default::default()
+        };
+        let f_proj = SubscriptionFilter {
+            project_id: Some(pid),
+            ..Default::default()
+        };
+
+        assert!(f_old.matches(&switch_ev));
+        assert!(f_new.matches(&switch_ev));
+        assert!(!f_other.matches(&switch_ev));
+        assert!(f_proj.matches(&switch_ev));
     }
 }

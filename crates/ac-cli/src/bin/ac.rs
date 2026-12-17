@@ -3,17 +3,16 @@
 //! Communicates with the daemon via the Unix domain socket.
 //! Each command sends a JSON request and prints the JSON response.
 
+use ac_core::{
+    platform::ipc::{split_stream, IpcStream},
+    types::{ApiRequest, ApiResponse},
+};
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
 use serde_json::json;
 use std::io::IsTerminal;
 use std::path::PathBuf;
-use tokio::{
-    io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
-    net::UnixStream,
-};
-
-use ac_core::types::{ApiRequest, ApiResponse};
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
 // ── CLI definition ────────────────────────────────────────────────────────────
 
@@ -26,19 +25,15 @@ use ac_core::types::{ApiRequest, ApiResponse};
 )]
 struct Cli {
     /// Path to the daemon Unix socket.
-    #[arg(
-        long,
-        env = "AC_SOCKET",
-        default_value_os_t = ac_core::config::Config::default().socket_path
-    )]
-    socket: PathBuf,
+    #[arg(long, global = true, env = "AC_SOCKET")]
+    socket: Option<PathBuf>,
 
     /// Output raw JSON responses (default: pretty-printed).
-    #[arg(long)]
+    #[arg(long, global = true)]
     json: bool,
 
     /// Output plain tab-delimited text without headers or dividers (ideal for unix pipes and scripts).
-    #[arg(long, short = 'p')]
+    #[arg(long, short = 'p', global = true)]
     plain: bool,
 
     #[command(subcommand)]
@@ -65,6 +60,12 @@ enum Commands {
     /// Policy management commands (Phase 3).
     #[command(subcommand)]
     Policy(PolicyCmd),
+    /// Reusable session preset commands.
+    #[command(subcommand)]
+    Preset(PresetCmd),
+    /// Desktop notification and webhook commands.
+    #[command(subcommand)]
+    Notify(NotifyCmd),
     /// Audit log commands (Phase 3).
     #[command(subcommand)]
     Audit(AuditCmd),
@@ -73,27 +74,41 @@ enum Commands {
     Events(EventsCmd),
     /// Daemon status.
     Status,
-    /// Log in to an account (e.g. Antigravity / Google).
+    /// Log in to an account (Antigravity / Google or Claude Code).
     Login {
+        /// Provider to authenticate with ("agy" or "claude").
+        #[arg(long, default_value = "agy")]
+        provider: String,
         /// Optional friendly label for the account.
         #[arg(short, long)]
         name: Option<String>,
-        /// Don't open a browser: print the login URL and paste the redirect URL back.
+        /// Don't open a browser: print the login URL and paste the redirect URL back (Antigravity).
         #[arg(long)]
         cli: bool,
+        /// Read Anthropic API key from this environment variable (Claude).
+        #[arg(long, conflicts_with = "api_key_stdin")]
+        api_key_env: Option<String>,
+        /// Read Anthropic API key from stdin (Claude).
+        #[arg(long)]
+        api_key_stdin: bool,
     },
     /// Launch the interactive Ratatui TUI dashboard.
     Tui,
     /// Launch the interactive Ratatui TUI dashboard (alias for tui).
     Dashboard,
+    /// Guided onboarding wizard to initialize AgentControll configuration, presets, and projects.
+    Init(ac_cli::init::InitArgs),
+    /// Show or open the localhost Web Companion dashboard URL.
+    Web {
+        /// Open the Web Companion URL in your default browser.
+        #[arg(long)]
+        open: bool,
+    },
     /// Diagnose AgentControll installation, configuration, Antigravity integration, accounts, profiles, and sessions.
     Doctor {
         /// Perform additional safe deep diagnostics.
         #[arg(long)]
         deep: bool,
-        /// Return machine-readable JSON.
-        #[arg(long)]
-        json: bool,
     },
 }
 
@@ -101,28 +116,68 @@ enum Commands {
 #[derive(Subcommand)]
 enum ConversationCmd {
     /// List discovered conversations from host storage and account profiles.
-    List,
+    List {
+        /// Optional account ID or label to filter conversations.
+        #[arg(long)]
+        account: Option<String>,
+    },
+    /// Show read-only conversation metadata and transcript turns.
+    #[command(aliases = ["history", "view"])]
+    Show {
+        /// Conversation ID.
+        conversation_id: String,
+        /// Optional source account ID or label.
+        #[arg(long)]
+        account: Option<String>,
+        /// Optional maximum number of recent turns to display.
+        #[arg(long)]
+        limit: Option<usize>,
+    },
+    /// Copy allowlisted conversation data into a target account profile.
+    #[command(aliases = ["share", "import"])]
+    Copy {
+        /// Conversation ID to copy.
+        conversation_id: String,
+        /// Optional source account ID or label (auto-discovered if omitted).
+        #[arg(long = "from")]
+        from: Option<String>,
+        /// Target account ID or label.
+        #[arg(long = "to")]
+        to: String,
+        /// Overwrite an existing conversation DB in the target profile.
+        #[arg(long)]
+        overwrite: bool,
+    },
 }
 
 #[derive(Subcommand)]
 enum SessionCmd {
     /// Create a new session (without starting it).
     Create {
-        /// Task description for the agent.
+        /// Task description for the agent (optional when --preset has a default task or instructions).
         #[arg(short, long)]
-        task: String,
-        /// Agent type (default: agy).
-        #[arg(short, long, default_value = "agy")]
-        agent_type: String,
+        task: Option<String>,
+        /// Agent type (default: agy, or preset's agent_type when --preset is used).
+        #[arg(short, long)]
+        agent_type: Option<String>,
+        /// Optional preset name or ID.
+        #[arg(long)]
+        preset: Option<String>,
         /// Optional project ID.
         #[arg(long)]
         project_id: Option<String>,
         /// Optional explicit account ID.
         #[arg(long)]
         account_id: Option<String>,
+        /// Optional working directory.
+        #[arg(long)]
+        working_dir: Option<String>,
         /// Optional conversation ID to resume.
         #[arg(short = 'c', long = "conversation")]
         conversation: Option<String>,
+        /// Optional source account ID or label to import --conversation from.
+        #[arg(long = "from-account")]
+        from_account: Option<String>,
     },
     /// Start a session (transition Idle → Starting → Working).
     Start {
@@ -131,21 +186,30 @@ enum SessionCmd {
     },
     /// Create and immediately start a session.
     Run {
-        /// Task description for the agent.
+        /// Task description for the agent (optional when --preset has a default task or instructions).
         #[arg(short, long)]
-        task: String,
-        /// Agent type (default: agy).
-        #[arg(short, long, default_value = "agy")]
-        agent_type: String,
+        task: Option<String>,
+        /// Agent type (default: agy, or preset's agent_type when --preset is used).
+        #[arg(short, long)]
+        agent_type: Option<String>,
+        /// Optional preset name or ID.
+        #[arg(long)]
+        preset: Option<String>,
         /// Optional project ID.
         #[arg(long)]
         project_id: Option<String>,
         /// Optional explicit account ID.
         #[arg(long)]
         account_id: Option<String>,
+        /// Optional working directory.
+        #[arg(long)]
+        working_dir: Option<String>,
         /// Optional conversation ID to resume.
         #[arg(short = 'c', long = "conversation")]
         conversation: Option<String>,
+        /// Optional source account ID or label to import --conversation from.
+        #[arg(long = "from-account")]
+        from_account: Option<String>,
     },
     /// Pause a running session.
     Pause {
@@ -224,7 +288,7 @@ enum AccountCmd {
     Register {
         #[arg(short, long)]
         label: String,
-        #[arg(short, long)]
+        #[arg(long)]
         provider: String,
         /// Comma-separated list of agent types this account supports.
         #[arg(long, default_value = "agy")]
@@ -273,14 +337,35 @@ enum AccountCmd {
         #[arg(long)]
         cli: bool,
     },
+    /// Add a new Claude Code account.
+    AddClaude {
+        /// Optional friendly label for the account.
+        #[arg(short, long)]
+        name: Option<String>,
+        /// Read Anthropic API key from this environment variable.
+        #[arg(long, conflicts_with = "api_key_stdin")]
+        api_key_env: Option<String>,
+        /// Read Anthropic API key from stdin.
+        #[arg(long)]
+        api_key_stdin: bool,
+    },
     /// Log in to an account (alias for add).
     Login {
+        /// Provider to authenticate with ("agy" or "claude").
+        #[arg(long, default_value = "agy")]
+        provider: String,
         /// Optional friendly label for the account.
         #[arg(short, long)]
         name: Option<String>,
         /// Don't open a browser: print the login URL and paste the redirect URL back.
         #[arg(long)]
         cli: bool,
+        /// Read Anthropic API key from this environment variable (Claude).
+        #[arg(long, conflicts_with = "api_key_stdin")]
+        api_key_env: Option<String>,
+        /// Read Anthropic API key from stdin (Claude).
+        #[arg(long)]
+        api_key_stdin: bool,
     },
 }
 
@@ -402,7 +487,7 @@ enum PolicyCmd {
         #[arg(short, long, default_value = "global")]
         scope: String,
         /// Priority (higher evaluates first).
-        #[arg(short, long, default_value = "0")]
+        #[arg(long, default_value = "0")]
         priority: i32,
         /// Decision: "allow", "deny", or "require_human".
         #[arg(short, long)]
@@ -428,8 +513,101 @@ enum PolicyCmd {
         #[arg(short, long)]
         agent_type: Option<String>,
         /// Project ID to test.
-        #[arg(short, long)]
+        #[arg(long)]
         project_id: Option<String>,
+    },
+}
+
+/// Session preset management subcommands.
+#[derive(Subcommand)]
+enum PresetCmd {
+    /// List all saved session presets.
+    List,
+    /// Show details of a preset by name or ID.
+    Show {
+        /// Preset name or ID.
+        name: String,
+    },
+    /// Create a new reusable session preset.
+    Create {
+        /// Unique preset name.
+        name: String,
+        /// Optional description.
+        #[arg(short, long)]
+        description: Option<String>,
+        /// Agent type (default: agy).
+        #[arg(short, long, default_value = "agy")]
+        agent_type: String,
+        /// Optional default account label or ID.
+        #[arg(long)]
+        account: Option<String>,
+        /// Comma-separated account tags.
+        #[arg(long, default_value = "")]
+        account_tags: String,
+        /// Optional project name or ID.
+        #[arg(long)]
+        project: Option<String>,
+        /// Optional working directory.
+        #[arg(long)]
+        working_dir: Option<String>,
+        /// Optional model ID.
+        #[arg(long)]
+        model: Option<String>,
+        /// Execution mode: default, accept-edits, or plan.
+        #[arg(long, default_value = "default")]
+        execution_mode: String,
+        /// Permission mode: normal or dangerously-skip-permissions.
+        #[arg(long, default_value = "normal")]
+        permission_mode: String,
+        /// Enable host filesystem sandbox for sessions launched from this preset.
+        #[arg(long)]
+        sandbox: bool,
+        /// Sandbox backend: auto, bubblewrap, landlock, or off.
+        #[arg(long, default_value = "auto")]
+        sandbox_backend: String,
+        /// System instructions prepended to the session task.
+        #[arg(long)]
+        system_instructions: Option<String>,
+        /// Default task description used when --task is omitted.
+        #[arg(long)]
+        default_task: Option<String>,
+    },
+    /// Remove a preset by name or ID.
+    #[command(alias = "delete")]
+    Remove {
+        /// Preset name or ID.
+        name: String,
+    },
+    /// Create and immediately start a session from a preset.
+    Run {
+        /// Preset name or ID.
+        name: String,
+        /// Optional task override.
+        #[arg(short, long)]
+        task: Option<String>,
+        /// Optional working directory override.
+        #[arg(long)]
+        working_dir: Option<String>,
+        /// Optional account ID or label override.
+        #[arg(long)]
+        account: Option<String>,
+        /// Optional project ID override.
+        #[arg(long)]
+        project_id: Option<String>,
+    },
+}
+
+/// Notification and webhook testing subcommands.
+#[derive(Subcommand)]
+enum NotifyCmd {
+    /// Send a test desktop notification and fire configured webhooks.
+    Test {
+        /// Optional notification title override.
+        #[arg(long)]
+        title: Option<String>,
+        /// Optional notification body override.
+        #[arg(long)]
+        body: Option<String>,
     },
 }
 
@@ -449,7 +627,7 @@ enum AuditCmd {
 
 #[derive(Subcommand)]
 enum EventsCmd {
-    /// Query events from the event log (not yet implemented in daemon).
+    /// Query events from the event log.
     Query {
         /// Filter by session ID.
         #[arg(long)]
@@ -474,6 +652,58 @@ enum EventsCmd {
     },
 }
 
+// ── Config & path helpers ─────────────────────────────────────────────────────
+
+fn resolve_config_path() -> PathBuf {
+    std::env::var("AC_CONFIG")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| ac_core::platform::paths::config_dir().join("config.toml"))
+}
+
+fn load_config() -> Result<(PathBuf, ac_core::config::Config)> {
+    let path = resolve_config_path();
+    let cfg = ac_core::config::Config::load_if_exists(&path)?;
+    Ok((path, cfg))
+}
+
+fn resolve_socket(
+    cli_socket: Option<PathBuf>,
+    loaded_cfg: Option<&ac_core::config::Config>,
+) -> Result<PathBuf> {
+    if let Some(p) = cli_socket.filter(|p| !p.as_os_str().is_empty()) {
+        return Ok(p);
+    }
+    if let Some(cfg) = loaded_cfg {
+        return Ok(cfg.socket_path.clone());
+    }
+    let (_, cfg) = load_config()?;
+    Ok(cfg.socket_path)
+}
+
+/// Expand ONLY `~` or `~/` (or `~\`) prefixes against `home_dir()`, leaving
+/// relative paths unexpanded so daemon validation rejects relative `--working-dir`.
+fn expand_tilde_working_dir(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed == "~" {
+        return ac_core::platform::paths::home_dir()
+            .to_string_lossy()
+            .into_owned();
+    }
+    if let Some(rest) = trimmed
+        .strip_prefix("~/")
+        .or_else(|| trimmed.strip_prefix("~\\"))
+    {
+        let home = ac_core::platform::paths::home_dir();
+        if rest.is_empty() {
+            return home.to_string_lossy().into_owned();
+        }
+        return home.join(rest).to_string_lossy().into_owned();
+    }
+    raw.to_string()
+}
+
 // ── Entry point ───────────────────────────────────────────────────────────────
 
 #[tokio::main]
@@ -481,14 +711,69 @@ async fn main() -> Result<()> {
     let cli = Cli::parse();
 
     if matches!(cli.command, Commands::Tui | Commands::Dashboard) {
-        return ac_tui::run_tui(cli.socket).await;
+        let socket = resolve_socket(cli.socket, None)?;
+        let client = ac_cli::client::DaemonClient::new(socket.clone());
+        client.ensure_daemon_running().await?;
+        return ac_tui::run_tui(socket).await;
     }
 
-    if let Commands::Doctor { deep, json } = cli.command {
+    if let Commands::Init(args) = cli.command {
+        let socket = resolve_socket(cli.socket, None)?;
+        let summary = ac_cli::init::run_init_wizard(args, socket).await?;
+        if cli.json {
+            println!(
+                "{}",
+                serde_json::to_string(&json!({
+                    "config_path": summary.config_path,
+                    "settings_path": summary.settings_path,
+                    "presets_path": summary.presets_path,
+                    "config_written": summary.config_written,
+                    "settings_written": summary.settings_written,
+                    "presets_written": summary.presets_written,
+                    "default_agent": summary.default_agent,
+                    "sandbox_enabled": summary.sandbox_enabled,
+                    "desktop_notifications": summary.desktop_notifications,
+                    "registered_project_id": summary.registered_project_id,
+                    "daemon_reachable": summary.daemon_reachable,
+                }))?
+            );
+        }
+        return Ok(());
+    }
+
+    if let Commands::Web { open } = cli.command {
+        let (config_path, cfg) = load_config()?;
+        if !cfg.web_enabled {
+            anyhow::bail!(
+                "Web Companion is disabled in config ({}). Set `web_enabled = true` to enable it.",
+                config_path.display()
+            );
+        }
+        let socket = resolve_socket(cli.socket, Some(&cfg))?;
+        let client = ac_cli::client::DaemonClient::new(socket);
+        client.ensure_daemon_running().await?;
+        let url = format!("http://{}", cfg.web_bind_addr);
+        if open && !ac_core::agy_auth::open_browser(&url) {
+            eprintln!("Could not open a browser automatically.");
+        }
+        if cli.json {
+            println!("{}", serde_json::to_string(&json!({ "url": url }))?);
+        } else {
+            println!("AgentControll Web Companion: {url}");
+        }
+        return Ok(());
+    }
+
+    if let Commands::Doctor { deep } = cli.command {
+        let socket_path = cli
+            .socket
+            .clone()
+            .filter(|p| !p.as_os_str().is_empty())
+            .or_else(|| load_config().ok().map(|(_, c)| c.socket_path));
         let code = ac_cli::doctor::run_doctor(ac_core::doctor::DoctorOpts {
             deep,
-            json: json || cli.json,
-            socket_path: Some(cli.socket),
+            json: cli.json,
+            socket_path,
             ..Default::default()
         })
         .await?;
@@ -496,35 +781,99 @@ async fn main() -> Result<()> {
     }
 
     if let Commands::Login {
+        ref provider,
         ref name,
         cli: cli_mode,
+        ref api_key_env,
+        api_key_stdin,
     } = cli.command
     {
-        let client = ac_cli::client::DaemonClient::new(cli.socket);
+        let socket = resolve_socket(cli.socket, None)?;
+        let client = ac_cli::client::DaemonClient::new(socket);
+        client.ensure_daemon_running().await?;
+        if ac_core::claude_auth::is_claude_provider(provider) {
+            ac_cli::auth::run_add_claude_account_flow(
+                &client,
+                name.clone(),
+                api_key_env.clone(),
+                api_key_stdin,
+            )
+            .await?;
+        } else if matches!(
+            provider.trim().to_ascii_lowercase().as_str(),
+            "agy" | "antigravity"
+        ) {
+            ac_cli::auth::run_add_account_flow(&client, name.clone(), cli_mode).await?;
+        } else {
+            anyhow::bail!("Unsupported provider '{provider}'. Supported providers: agy, claude");
+        }
+        return Ok(());
+    }
+
+    if let Commands::Account(AccountCmd::AddClaude {
+        ref name,
+        ref api_key_env,
+        api_key_stdin,
+    }) = cli.command
+    {
+        let socket = resolve_socket(cli.socket, None)?;
+        let client = ac_cli::client::DaemonClient::new(socket);
+        client.ensure_daemon_running().await?;
+        ac_cli::auth::run_add_claude_account_flow(
+            &client,
+            name.clone(),
+            api_key_env.clone(),
+            api_key_stdin,
+        )
+        .await?;
+        return Ok(());
+    }
+
+    if let Commands::Account(AccountCmd::Add {
+        ref name,
+        cli: cli_mode,
+    }) = cli.command
+    {
+        let socket = resolve_socket(cli.socket, None)?;
+        let client = ac_cli::client::DaemonClient::new(socket);
         client.ensure_daemon_running().await?;
         ac_cli::auth::run_add_account_flow(&client, name.clone(), cli_mode).await?;
         return Ok(());
     }
 
-    if let Commands::Account(
-        AccountCmd::Add {
-            ref name,
-            cli: cli_mode,
-        }
-        | AccountCmd::Login {
-            ref name,
-            cli: cli_mode,
-        },
-    ) = cli.command
+    if let Commands::Account(AccountCmd::Login {
+        ref provider,
+        ref name,
+        cli: cli_mode,
+        ref api_key_env,
+        api_key_stdin,
+    }) = cli.command
     {
-        let client = ac_cli::client::DaemonClient::new(cli.socket);
+        let socket = resolve_socket(cli.socket, None)?;
+        let client = ac_cli::client::DaemonClient::new(socket);
         client.ensure_daemon_running().await?;
-        ac_cli::auth::run_add_account_flow(&client, name.clone(), cli_mode).await?;
+        if ac_core::claude_auth::is_claude_provider(provider) {
+            ac_cli::auth::run_add_claude_account_flow(
+                &client,
+                name.clone(),
+                api_key_env.clone(),
+                api_key_stdin,
+            )
+            .await?;
+        } else if matches!(
+            provider.trim().to_ascii_lowercase().as_str(),
+            "agy" | "antigravity"
+        ) {
+            ac_cli::auth::run_add_account_flow(&client, name.clone(), cli_mode).await?;
+        } else {
+            anyhow::bail!("Unsupported provider '{provider}'. Supported providers: agy, claude");
+        }
         return Ok(());
     }
 
     if let Commands::Account(AccountCmd::Remove { ref account, yes }) = cli.command {
-        let client = ac_cli::client::DaemonClient::new(cli.socket);
+        let socket = resolve_socket(cli.socket, None)?;
+        let client = ac_cli::client::DaemonClient::new(socket);
         client.ensure_daemon_running().await?;
         return ac_cli::launcher::remove_account_command(&client, account, yes).await;
     }
@@ -532,9 +881,9 @@ async fn main() -> Result<()> {
     if let Commands::Events(EventsCmd::Verify { ref db }) = cli.command {
         let db_path = match db {
             Some(p) => p.clone(),
-            None => ac_core::config::Config::default().db_path,
+            None => load_config()?.1.db_path,
         };
-        let store = ac_core::event_store::EventStore::open(&db_path)?;
+        let store = ac_core::event_store::EventStore::open_for_verification(&db_path)?;
         let report = store.verify_integrity()?;
         if cli.json {
             println!("{}", serde_json::to_string(&report)?);
@@ -563,10 +912,10 @@ async fn main() -> Result<()> {
     if let Commands::Events(EventsCmd::Replay { ref db }) = cli.command {
         let db_path = match db {
             Some(p) => p.clone(),
-            None => ac_core::config::Config::default().db_path,
+            None => load_config()?.1.db_path,
         };
         let start = std::time::Instant::now();
-        let store = ac_core::event_store::EventStore::open(&db_path)?;
+        let store = ac_core::event_store::EventStore::open_read_only(&db_path)?;
         let total_events = store.max_seq()?;
         let (event_tx, _) = tokio::sync::broadcast::channel(16);
         let (_cmd_tx, cmd_rx) = tokio::sync::mpsc::channel(16);
@@ -578,7 +927,7 @@ async fn main() -> Result<()> {
             3,
             adapter_factory,
         );
-        mgr.recover_from_store()?;
+        mgr.replay_read_only()?;
         let elapsed = start.elapsed();
         let sessions = mgr.sessions();
         if cli.json {
@@ -603,14 +952,15 @@ async fn main() -> Result<()> {
     }
 
     let (cmd, params) = build_request(&cli.command)?;
+    let socket = resolve_socket(cli.socket, None)?;
 
     if cmd == "events.subscribe" {
         // Streaming: print each event line as it arrives
-        subscribe_events(&cli.socket).await?;
+        subscribe_events(&socket).await?;
         return Ok(());
     }
 
-    let resp = send_command(&cli.socket, &cmd, params).await?;
+    let resp = send_command(&socket, &cmd, params).await?;
 
     let plain = cli.plain || !std::io::stdout().is_terminal();
 
@@ -630,7 +980,12 @@ async fn main() -> Result<()> {
 fn build_request(commands: &Commands) -> Result<(String, serde_json::Value)> {
     let (cmd, params) = match commands {
         Commands::Status => ("daemon.status".to_owned(), json!({})),
-        Commands::Tui | Commands::Dashboard | Commands::Login { .. } | Commands::Doctor { .. } => {
+        Commands::Tui
+        | Commands::Dashboard
+        | Commands::Init(_)
+        | Commands::Web { .. }
+        | Commands::Login { .. }
+        | Commands::Doctor { .. } => {
             unreachable!()
         }
 
@@ -638,18 +993,43 @@ fn build_request(commands: &Commands) -> Result<(String, serde_json::Value)> {
             SessionCmd::Create {
                 task,
                 agent_type,
+                preset,
                 project_id,
                 account_id,
+                working_dir,
                 conversation,
+                from_account,
             } => {
+                if preset.is_none() && task.as_deref().map(str::trim).unwrap_or("").is_empty() {
+                    anyhow::bail!("--task is required unless --preset is specified");
+                }
                 let mut map = serde_json::Map::new();
-                map.insert("task_description".into(), json!(task));
-                map.insert("agent_type".into(), json!(agent_type));
-                map.insert("project_id".into(), json!(project_id));
-                map.insert("account_id".into(), json!(account_id));
+                if let Some(t) = task {
+                    map.insert("task_description".into(), json!(t));
+                }
+                if let Some(at) = agent_type {
+                    map.insert("agent_type".into(), json!(at));
+                } else if preset.is_none() {
+                    map.insert("agent_type".into(), json!("agy"));
+                }
+                if let Some(p) = preset {
+                    map.insert("preset".into(), json!(p));
+                }
+                if let Some(pid) = project_id {
+                    map.insert("project_id".into(), json!(pid));
+                }
+                if let Some(aid) = account_id {
+                    map.insert("account_id".into(), json!(aid));
+                }
+                if let Some(wd) = working_dir {
+                    map.insert("working_dir".into(), json!(expand_tilde_working_dir(wd)));
+                }
                 if let Some(cid) = conversation {
                     map.insert("conversation_id".into(), json!(cid));
                     map.insert("launch".into(), json!({ "conversation_id": cid }));
+                }
+                if let Some(fa) = from_account {
+                    map.insert("source_account_id".into(), json!(fa));
                 }
                 ("session.create".to_owned(), serde_json::Value::Object(map))
             }
@@ -660,18 +1040,43 @@ fn build_request(commands: &Commands) -> Result<(String, serde_json::Value)> {
             SessionCmd::Run {
                 task,
                 agent_type,
+                preset,
                 project_id,
                 account_id,
+                working_dir,
                 conversation,
+                from_account,
             } => {
+                if preset.is_none() && task.as_deref().map(str::trim).unwrap_or("").is_empty() {
+                    anyhow::bail!("--task is required unless --preset is specified");
+                }
                 let mut map = serde_json::Map::new();
-                map.insert("task_description".into(), json!(task));
-                map.insert("agent_type".into(), json!(agent_type));
-                map.insert("project_id".into(), json!(project_id));
-                map.insert("account_id".into(), json!(account_id));
+                if let Some(t) = task {
+                    map.insert("task_description".into(), json!(t));
+                }
+                if let Some(at) = agent_type {
+                    map.insert("agent_type".into(), json!(at));
+                } else if preset.is_none() {
+                    map.insert("agent_type".into(), json!("agy"));
+                }
+                if let Some(p) = preset {
+                    map.insert("preset".into(), json!(p));
+                }
+                if let Some(pid) = project_id {
+                    map.insert("project_id".into(), json!(pid));
+                }
+                if let Some(aid) = account_id {
+                    map.insert("account_id".into(), json!(aid));
+                }
+                if let Some(wd) = working_dir {
+                    map.insert("working_dir".into(), json!(expand_tilde_working_dir(wd)));
+                }
                 if let Some(cid) = conversation {
                     map.insert("conversation_id".into(), json!(cid));
                     map.insert("launch".into(), json!({ "conversation_id": cid }));
+                }
+                if let Some(fa) = from_account {
+                    map.insert("source_account_id".into(), json!(fa));
                 }
                 (
                     "session.create_and_start".to_owned(),
@@ -735,7 +1140,52 @@ fn build_request(commands: &Commands) -> Result<(String, serde_json::Value)> {
         },
 
         Commands::Conversation(c) => match c {
-            ConversationCmd::List => ("conversation.list".to_owned(), json!({})),
+            ConversationCmd::List { account } => {
+                let mut map = serde_json::Map::new();
+                if let Some(a) = account {
+                    map.insert("account_id".into(), json!(a));
+                }
+                (
+                    "conversation.list".to_owned(),
+                    serde_json::Value::Object(map),
+                )
+            }
+            ConversationCmd::Show {
+                conversation_id,
+                account,
+                limit,
+            } => {
+                let mut map = serde_json::Map::new();
+                map.insert("conversation_id".into(), json!(conversation_id));
+                if let Some(a) = account {
+                    map.insert("account_id".into(), json!(a));
+                }
+                if let Some(l) = limit {
+                    map.insert("limit".into(), json!(l));
+                }
+                (
+                    "conversation.show".to_owned(),
+                    serde_json::Value::Object(map),
+                )
+            }
+            ConversationCmd::Copy {
+                conversation_id,
+                from,
+                to,
+                overwrite,
+            } => {
+                let mut map = serde_json::Map::new();
+                map.insert("conversation_id".into(), json!(conversation_id));
+                map.insert("target_account_id".into(), json!(to));
+                if let Some(src) = from {
+                    map.insert("source_account_id".into(), json!(src));
+                }
+                map.insert("overwrite".into(), json!(overwrite));
+                (
+                    "conversation.copy".to_owned(),
+                    serde_json::Value::Object(map),
+                )
+            }
         },
 
         Commands::Account(a) => match a {
@@ -792,7 +1242,10 @@ fn build_request(commands: &Commands) -> Result<(String, serde_json::Value)> {
                 "account.enable".to_owned(),
                 json!({ "account_id": account_id }),
             ),
-            AccountCmd::Add { .. } | AccountCmd::Login { .. } | AccountCmd::Remove { .. } => {
+            AccountCmd::Add { .. }
+            | AccountCmd::AddClaude { .. }
+            | AccountCmd::Login { .. }
+            | AccountCmd::Remove { .. } => {
                 unreachable!()
             }
         },
@@ -912,7 +1365,10 @@ fn build_request(commands: &Commands) -> Result<(String, serde_json::Value)> {
                 disabled,
             } => {
                 let conditions_val: serde_json::Value =
-                    serde_json::from_str(conditions).unwrap_or(json!([]));
+                    serde_json::from_str(conditions).context("Invalid --conditions JSON")?;
+                if !conditions_val.is_array() {
+                    anyhow::bail!("Invalid --conditions JSON: expected a JSON array");
+                }
                 (
                     "policy.upsert".to_owned(),
                     json!({
@@ -944,6 +1400,96 @@ fn build_request(commands: &Commands) -> Result<(String, serde_json::Value)> {
             ),
         },
 
+        Commands::Preset(p) => match p {
+            PresetCmd::List => ("preset.list".to_owned(), json!({})),
+            PresetCmd::Show { name } => ("preset.get".to_owned(), json!({ "name": name })),
+            PresetCmd::Create {
+                name,
+                description,
+                agent_type,
+                account,
+                account_tags,
+                project,
+                working_dir,
+                model,
+                execution_mode,
+                permission_mode,
+                sandbox,
+                sandbox_backend,
+                system_instructions,
+                default_task,
+            } => {
+                let tags_vec: Vec<&str> = if account_tags.trim().is_empty() {
+                    vec![]
+                } else {
+                    account_tags
+                        .split(',')
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .collect()
+                };
+                let sandbox_val = if *sandbox {
+                    json!({
+                        "enabled": true,
+                        "backend": sandbox_backend,
+                        "strict": false,
+                        "allow_network": true,
+                    })
+                } else {
+                    serde_json::Value::Null
+                };
+                (
+                    "preset.create".to_owned(),
+                    json!({
+                        "name": name,
+                        "description": description,
+                        "agent_type": agent_type,
+                        "account": account,
+                        "account_tags": tags_vec,
+                        "project": project,
+                        "working_dir": working_dir.as_deref().map(expand_tilde_working_dir),
+                        "model": model,
+                        "execution_mode": execution_mode,
+                        "permission_mode": permission_mode,
+                        "sandbox": sandbox_val,
+                        "system_instructions": system_instructions,
+                        "default_task": default_task,
+                    }),
+                )
+            }
+            PresetCmd::Remove { name } => ("preset.remove".to_owned(), json!({ "name": name })),
+            PresetCmd::Run {
+                name,
+                task,
+                working_dir,
+                account,
+                project_id,
+            } => {
+                let mut map = serde_json::Map::new();
+                map.insert("preset".into(), json!(name));
+                if let Some(t) = task {
+                    map.insert("task_description".into(), json!(t));
+                }
+                if let Some(wd) = working_dir {
+                    map.insert("working_dir".into(), json!(expand_tilde_working_dir(wd)));
+                }
+                if let Some(acct) = account {
+                    map.insert("account_id".into(), json!(acct));
+                }
+                if let Some(pid) = project_id {
+                    map.insert("project_id".into(), json!(pid));
+                }
+                ("session.run".to_owned(), serde_json::Value::Object(map))
+            }
+        },
+
+        Commands::Notify(n) => match n {
+            NotifyCmd::Test { title, body } => (
+                "notification.test".to_owned(),
+                json!({ "title": title, "body": body }),
+            ),
+        },
+
         Commands::Audit(a) => match a {
             AuditCmd::List { session_id, limit } => (
                 "audit.list".to_owned(),
@@ -966,15 +1512,15 @@ fn build_request(commands: &Commands) -> Result<(String, serde_json::Value)> {
 // ── Socket helpers ────────────────────────────────────────────────────────────
 
 async fn send_command(
-    socket_path: &PathBuf,
+    socket_path: &std::path::Path,
     cmd: &str,
     params: serde_json::Value,
 ) -> Result<ApiResponse> {
-    let stream = UnixStream::connect(socket_path)
+    let stream = IpcStream::connect(socket_path)
         .await
         .with_context(|| format!("connecting to daemon socket: {}", socket_path.display()))?;
 
-    let (read_half, mut write_half) = stream.into_split();
+    let (read_half, mut write_half) = split_stream(stream);
 
     let req = ApiRequest {
         v: 1,
@@ -998,12 +1544,12 @@ async fn send_command(
     Ok(resp)
 }
 
-async fn subscribe_events(socket_path: &PathBuf) -> Result<()> {
-    let stream = UnixStream::connect(socket_path)
+async fn subscribe_events(socket_path: &std::path::Path) -> Result<()> {
+    let stream = IpcStream::connect(socket_path)
         .await
         .with_context(|| format!("connecting to {}", socket_path.display()))?;
 
-    let (read_half, mut write_half) = stream.into_split();
+    let (read_half, mut write_half) = split_stream(stream);
 
     let req = ApiRequest {
         v: 1,
@@ -1014,10 +1560,23 @@ async fn subscribe_events(socket_path: &PathBuf) -> Result<()> {
     let line = serde_json::to_string(&req)? + "\n";
     write_half.write_all(line.as_bytes()).await?;
 
-    println!("Subscribed to event stream (Ctrl-C to stop)...");
-
     let reader = BufReader::new(read_half);
     let mut lines = reader.lines();
+    let ack_line = lines
+        .next_line()
+        .await?
+        .context("Daemon closed connection without acknowledging subscription")?;
+    let ack: ApiResponse = serde_json::from_str(&ack_line)
+        .context("Failed to parse events.subscribe acknowledgement")?;
+    if !ack.ok {
+        if let Some(err) = ack.error {
+            anyhow::bail!("events.subscribe failed ({}): {}", err.code, err.message);
+        }
+        anyhow::bail!("events.subscribe rejected by daemon");
+    }
+
+    println!("Subscribed to event stream (Ctrl-C to stop)...");
+
     while let Some(line) = lines.next_line().await? {
         // Pretty-print events
         if let Ok(v) = serde_json::from_str::<serde_json::Value>(&line) {
@@ -1033,307 +1592,831 @@ async fn subscribe_events(socket_path: &PathBuf) -> Result<()> {
 
 fn print_response(resp: &ApiResponse, plain: bool) {
     if resp.ok {
-        if let Some(result) = &resp.result {
-            // Sessions list
-            if let Some(sessions) = result.get("sessions").and_then(|s| s.as_array()) {
-                if sessions.is_empty() {
-                    if !plain {
-                        println!("No sessions.");
-                    }
-                    return;
-                }
-                if plain {
-                    for s in sessions {
-                        let is_ext = s["is_external"].as_bool().unwrap_or(false);
-                        let ext_tag = if is_ext { "[EXT] " } else { "" };
-                        println!(
-                            "{}\t{}\t{}\t{}{}",
-                            s["id"].as_str().unwrap_or("?"),
-                            s["state"].as_str().unwrap_or("?"),
-                            s["agent_type"].as_str().unwrap_or("?"),
-                            ext_tag,
-                            s["task_description"].as_str().unwrap_or("?"),
-                        );
-                    }
-                    return;
-                }
-                println!(
-                    "{:<26}  {:<12}  {:<20}  {}",
-                    "SESSION ID", "STATE", "AGENT", "TASK"
-                );
-                println!("{}", "-".repeat(80));
-                for s in sessions {
-                    let is_ext = s["is_external"].as_bool().unwrap_or(false);
-                    let ext_badge = if is_ext { " [EXT]" } else { "" };
-                    let agent_str =
-                        format!("{}{}", s["agent_type"].as_str().unwrap_or("?"), ext_badge);
-                    println!(
-                        "{:<26}  {:<12}  {:<20}  {}",
-                        s["id"].as_str().unwrap_or("?"),
-                        s["state"].as_str().unwrap_or("?"),
-                        agent_str,
-                        s["task_description"].as_str().unwrap_or("?"),
-                    );
-                }
-                return;
-            }
-            // Conversations list
-            if let Some(conversations) = result.get("conversations").and_then(|c| c.as_array()) {
-                if conversations.is_empty() {
-                    if !plain {
-                        println!("No conversations found.");
-                    }
-                    return;
-                }
-                if plain {
-                    for c in conversations {
-                        let is_ext = c["is_external"].as_bool().unwrap_or(false);
-                        let source = if is_ext {
-                            "external".to_string()
-                        } else if let Some(aid) = c["account_id"].as_str() {
-                            format!("profile ({aid})")
-                        } else {
-                            "profile".to_string()
-                        };
-                        println!(
-                            "{}\t{}\t{}\t{}\t{}",
-                            c["conversation_id"].as_str().unwrap_or("?"),
-                            source,
-                            c["step_count"].as_u64().unwrap_or(0),
-                            c["last_modified_time"].as_str().unwrap_or("?"),
-                            c["title"].as_str().unwrap_or("?"),
-                        );
-                    }
-                    return;
-                }
-                println!(
-                    "{:<38}  {:<24}  {:<6}  {:<22}  {}",
-                    "CONVERSATION ID", "SOURCE", "STEPS", "LAST MODIFIED", "TITLE"
-                );
-                println!("{}", "-".repeat(110));
-                for c in conversations {
-                    let is_ext = c["is_external"].as_bool().unwrap_or(false);
-                    let source = if is_ext {
-                        "external".to_string()
-                    } else if let Some(aid) = c["account_id"].as_str() {
-                        format!("profile ({aid})")
-                    } else {
-                        "profile".to_string()
-                    };
-                    println!(
-                        "{:<38}  {:<24}  {:<6}  {:<22}  {}",
-                        c["conversation_id"].as_str().unwrap_or("?"),
-                        source,
-                        c["step_count"].as_u64().unwrap_or(0),
-                        c["last_modified_time"].as_str().unwrap_or("?"),
-                        c["title"].as_str().unwrap_or("?"),
-                    );
-                }
-                return;
-            }
-            // Accounts list
-            if let Some(accounts) = result.get("accounts").and_then(|a| a.as_array()) {
-                if accounts.is_empty() {
-                    if !plain {
-                        println!("No accounts.");
-                    }
-                    return;
-                }
-                if plain {
-                    for a in accounts {
-                        println!(
-                            "{}\t{}\t{}\t{}\t{}",
-                            a["id"]
-                                .as_str()
-                                .or_else(|| a["account_id"].as_str())
-                                .unwrap_or("?"),
-                            a["state"].as_str().unwrap_or("?"),
-                            a["provider"].as_str().unwrap_or("?"),
-                            a["concurrency_cap"].as_u64().unwrap_or(0),
-                            a["label"].as_str().unwrap_or("?"),
-                        );
-                    }
-                    return;
-                }
-                println!(
-                    "{:<26}  {:<12}  {:<14}  {:<4}  {}",
-                    "ACCOUNT ID", "STATE", "PROVIDER", "CAP", "LABEL"
-                );
-                println!("{}", "-".repeat(80));
-                for a in accounts {
-                    println!(
-                        "{:<26}  {:<12}  {:<14}  {:<4}  {}",
-                        a["id"]
-                            .as_str()
-                            .or_else(|| a["account_id"].as_str())
-                            .unwrap_or("?"),
-                        a["state"].as_str().unwrap_or("?"),
-                        a["provider"].as_str().unwrap_or("?"),
-                        a["concurrency_cap"].as_u64().unwrap_or(0),
-                        a["label"].as_str().unwrap_or("?"),
-                    );
-                }
-                return;
-            }
-            // Projects list
-            if let Some(projects) = result.get("projects").and_then(|p| p.as_array()) {
-                if projects.is_empty() {
-                    if !plain {
-                        println!("No projects.");
-                    }
-                    return;
-                }
-                if plain {
-                    for p in projects {
-                        println!(
-                            "{}\t{}\t{}",
-                            p["id"].as_str().unwrap_or("?"),
-                            p["name"].as_str().unwrap_or("?"),
-                            p["repo_path"].as_str().unwrap_or("?"),
-                        );
-                    }
-                    return;
-                }
-                println!("{:<26}  {:<20}  {}", "PROJECT ID", "NAME", "REPO");
-                println!("{}", "-".repeat(80));
-                for p in projects {
-                    println!(
-                        "{:<26}  {:<20}  {}",
-                        p["id"].as_str().unwrap_or("?"),
-                        p["name"].as_str().unwrap_or("?"),
-                        p["repo_path"].as_str().unwrap_or("?"),
-                    );
-                }
-                return;
-            }
-            // Interactions list
-            if let Some(interactions) = result.get("interactions").and_then(|i| i.as_array()) {
-                if interactions.is_empty() {
-                    if !plain {
-                        println!("No interactions.");
-                    }
-                    return;
-                }
-                if plain {
-                    for i in interactions {
-                        let details = i["tool_name"]
-                            .as_str()
-                            .or_else(|| i["prompt"].as_str())
-                            .unwrap_or("");
-                        println!(
-                            "{}\t{}\t{}\t{}\t{}",
-                            i["id"].as_str().unwrap_or("?"),
-                            i["session_id"].as_str().unwrap_or("?"),
-                            i["kind"].as_str().unwrap_or("?"),
-                            i["state"].as_str().unwrap_or("?"),
-                            details,
-                        );
-                    }
-                    return;
-                }
-                println!(
-                    "{:<26}  {:<26}  {:<16}  {:<14}  {}",
-                    "INTERACTION ID", "SESSION ID", "KIND", "STATE", "DETAILS"
-                );
-                println!("{}", "-".repeat(100));
-                for i in interactions {
-                    let details = i["tool_name"]
-                        .as_str()
-                        .or_else(|| i["prompt"].as_str())
-                        .unwrap_or("");
-                    println!(
-                        "{:<26}  {:<26}  {:<16}  {:<14}  {}",
-                        i["id"].as_str().unwrap_or("?"),
-                        i["session_id"].as_str().unwrap_or("?"),
-                        i["kind"].as_str().unwrap_or("?"),
-                        i["state"].as_str().unwrap_or("?"),
-                        details,
-                    );
-                }
-                return;
-            }
-            // Policies list
-            if let Some(policies) = result.get("policies").and_then(|p| p.as_array()) {
-                if policies.is_empty() {
-                    if !plain {
-                        println!("No policies.");
-                    }
-                    return;
-                }
-                if plain {
-                    for p in policies {
-                        println!(
-                            "{}\t{}\t{}\t{}\t{}",
-                            p["id"].as_str().unwrap_or("?"),
-                            p["priority"].as_i64().unwrap_or(0),
-                            p["decision"].as_str().unwrap_or("?"),
-                            p["scope"].as_str().unwrap_or("?"),
-                            p["name"].as_str().unwrap_or("?"),
-                        );
-                    }
-                    return;
-                }
-                println!(
-                    "{:<26}  {:<8}  {:<12}  {:<14}  {}",
-                    "POLICY ID", "PRIORITY", "DECISION", "SCOPE", "NAME"
-                );
-                println!("{}", "-".repeat(80));
-                for p in policies {
-                    println!(
-                        "{:<26}  {:<8}  {:<12}  {:<14}  {}",
-                        p["id"].as_str().unwrap_or("?"),
-                        p["priority"].as_i64().unwrap_or(0),
-                        p["decision"].as_str().unwrap_or("?"),
-                        p["scope"].as_str().unwrap_or("?"),
-                        p["name"].as_str().unwrap_or("?"),
-                    );
-                }
-                return;
-            }
-            // Audit entries list
-            if let Some(entries) = result.get("audit_entries").and_then(|e| e.as_array()) {
-                if entries.is_empty() {
-                    if !plain {
-                        println!("No audit entries.");
-                    }
-                    return;
-                }
-                if plain {
-                    for e in entries {
-                        println!(
-                            "{}\t{}\t{}\t{}",
-                            e["timestamp"].as_str().unwrap_or("?"),
-                            e["actor"].as_str().unwrap_or("?"),
-                            e["action"].as_str().unwrap_or("?"),
-                            e["rationale"].as_str().unwrap_or(""),
-                        );
-                    }
-                    return;
-                }
-                println!(
-                    "{:<24}  {:<20}  {:<14}  {}",
-                    "TIMESTAMP", "ACTOR", "ACTION", "RATIONALE"
-                );
-                println!("{}", "-".repeat(80));
-                for e in entries {
-                    println!(
-                        "{:<24}  {:<20}  {:<14}  {}",
-                        e["timestamp"].as_str().unwrap_or("?"),
-                        e["actor"].as_str().unwrap_or("?"),
-                        e["action"].as_str().unwrap_or("?"),
-                        e["rationale"].as_str().unwrap_or(""),
-                    );
-                }
-                return;
-            }
-            println!(
-                "{}",
-                serde_json::to_string_pretty(result).unwrap_or_default()
-            );
-        } else {
-            println!("OK");
-        }
+        let out = format_response(resp, plain);
+        print!("{out}");
     } else if let Some(err) = &resp.error {
         eprintln!("Error [{}]: {}", err.code, err.message);
+    }
+}
+
+fn format_response(resp: &ApiResponse, plain: bool) -> String {
+    use std::fmt::Write as _;
+
+    let mut out = String::new();
+    if !resp.ok {
+        return out;
+    }
+
+    let Some(result) = &resp.result else {
+        let _ = writeln!(out, "OK");
+        return out;
+    };
+
+    // Sessions list
+    if let Some(sessions) = result.get("sessions").and_then(|s| s.as_array()) {
+        if sessions.is_empty() {
+            if !plain {
+                let _ = writeln!(out, "No sessions.");
+            }
+            return out;
+        }
+        if plain {
+            for s in sessions {
+                let is_ext = s["is_external"].as_bool().unwrap_or(false);
+                let ext_tag = if is_ext { "[EXT] " } else { "" };
+                let _ = writeln!(
+                    out,
+                    "{}\t{}\t{}\t{}{}",
+                    s["id"].as_str().unwrap_or("?"),
+                    s["state"].as_str().unwrap_or("?"),
+                    s["agent_type"].as_str().unwrap_or("?"),
+                    ext_tag,
+                    s["task_description"].as_str().unwrap_or("?"),
+                );
+            }
+            return out;
+        }
+        let _ = writeln!(
+            out,
+            "{:<26}  {:<12}  {:<20}  TASK",
+            "SESSION ID", "STATE", "AGENT"
+        );
+        let _ = writeln!(out, "{}", "-".repeat(80));
+        for s in sessions {
+            let is_ext = s["is_external"].as_bool().unwrap_or(false);
+            let ext_badge = if is_ext { " [EXT]" } else { "" };
+            let agent_str = format!("{}{}", s["agent_type"].as_str().unwrap_or("?"), ext_badge);
+            let _ = writeln!(
+                out,
+                "{:<26}  {:<12}  {:<20}  {}",
+                s["id"].as_str().unwrap_or("?"),
+                s["state"].as_str().unwrap_or("?"),
+                agent_str,
+                s["task_description"].as_str().unwrap_or("?"),
+            );
+        }
+        return out;
+    }
+
+    // Conversations list
+    if let Some(conversations) = result.get("conversations").and_then(|c| c.as_array()) {
+        if conversations.is_empty() {
+            if !plain {
+                let _ = writeln!(out, "No conversations found.");
+            }
+            return out;
+        }
+        let format_source = |c: &serde_json::Value| -> String {
+            let is_ext = c["is_external"].as_bool().unwrap_or(false);
+            if is_ext {
+                "external".to_string()
+            } else {
+                match (c["account_label"].as_str(), c["account_id"].as_str()) {
+                    (Some(lbl), Some(aid)) => format!("{lbl} ({aid})"),
+                    (Some(lbl), None) => lbl.to_string(),
+                    (None, Some(aid)) => format!("profile ({aid})"),
+                    (None, None) => "profile".to_string(),
+                }
+            }
+        };
+        if plain {
+            for c in conversations {
+                let source = format_source(c);
+                let _ = writeln!(
+                    out,
+                    "{}\t{}\t{}\t{}\t{}",
+                    c["conversation_id"].as_str().unwrap_or("?"),
+                    source,
+                    c["step_count"].as_u64().unwrap_or(0),
+                    c["last_modified_time"].as_str().unwrap_or("?"),
+                    c["title"].as_str().unwrap_or("?"),
+                );
+            }
+            return out;
+        }
+        let _ = writeln!(
+            out,
+            "{:<38}  {:<24}  {:<6}  {:<22}  TITLE",
+            "CONVERSATION ID", "SOURCE", "STEPS", "LAST MODIFIED"
+        );
+        let _ = writeln!(out, "{}", "-".repeat(110));
+        for c in conversations {
+            let source = format_source(c);
+            let _ = writeln!(
+                out,
+                "{:<38}  {:<24}  {:<6}  {:<22}  {}",
+                c["conversation_id"].as_str().unwrap_or("?"),
+                source,
+                c["step_count"].as_u64().unwrap_or(0),
+                c["last_modified_time"].as_str().unwrap_or("?"),
+                c["title"].as_str().unwrap_or("?"),
+            );
+        }
+        return out;
+    }
+
+    // Conversation history (conversation.show)
+    if let Some(turns) = result.get("turns").and_then(|t| t.as_array()) {
+        if plain {
+            for t in turns {
+                let user_body = t["user_body"]
+                    .as_str()
+                    .unwrap_or("")
+                    .replace(['\r', '\n', '\t'], " ");
+                let agent_body = t["agent_body"]
+                    .as_str()
+                    .unwrap_or("")
+                    .replace(['\r', '\n', '\t'], " ");
+                let _ = writeln!(
+                    out,
+                    "{}\t{}\t{}",
+                    t["chunk_index"].as_i64().unwrap_or(0),
+                    user_body,
+                    agent_body,
+                );
+            }
+            return out;
+        }
+        let cid = result["conversation_id"].as_str().unwrap_or("?");
+        let title = result["title"].as_str().unwrap_or("");
+        let is_ext = result["is_external"].as_bool().unwrap_or(false);
+        let source = if is_ext {
+            "external".to_string()
+        } else {
+            match (
+                result["source_account_label"].as_str(),
+                result["source_account_id"].as_str(),
+            ) {
+                (Some(lbl), Some(aid)) => format!("{lbl} ({aid})"),
+                (Some(lbl), None) => lbl.to_string(),
+                (None, Some(aid)) => format!("profile ({aid})"),
+                (None, None) => "profile".to_string(),
+            }
+        };
+        let _ = writeln!(out, "Conversation: {}", cid);
+        if !title.is_empty() {
+            let _ = writeln!(out, "Title:        {}", title);
+        }
+        let _ = writeln!(out, "Source:       {}", source);
+        let _ = writeln!(
+            out,
+            "Steps:        {}",
+            result["step_count"].as_u64().unwrap_or(0)
+        );
+        let _ = writeln!(
+            out,
+            "Modified:     {}",
+            result["last_modified_time"].as_str().unwrap_or("?")
+        );
+        if let Some(ws) = result["workspace_path"].as_str() {
+            let _ = writeln!(out, "Workspace:    {}", ws);
+        }
+        let _ = writeln!(out);
+        if turns.is_empty() {
+            let _ = writeln!(out, "No transcript turns.");
+            return out;
+        }
+        for (idx, t) in turns.iter().enumerate() {
+            let chunk = t["chunk_index"].as_i64().unwrap_or(idx as i64);
+            let _ = writeln!(out, "[Turn {}]", chunk);
+            let _ = writeln!(out, "User:  {}", t["user_body"].as_str().unwrap_or(""));
+            let _ = writeln!(out, "Agent: {}", t["agent_body"].as_str().unwrap_or(""));
+            if idx + 1 < turns.len() {
+                let _ = writeln!(out);
+            }
+        }
+        return out;
+    }
+
+    // Conversation copy/import result (conversation.copy)
+    if result.get("target_account_id").is_some()
+        && result.get("already_present").is_some()
+        && result.get("conversation_id").is_some()
+    {
+        let cid = result["conversation_id"].as_str().unwrap_or("?");
+        let is_ext = result["source_is_external"].as_bool().unwrap_or(false);
+        let source = if is_ext {
+            "external".to_string()
+        } else {
+            match (
+                result["source_account_label"].as_str(),
+                result["source_account_id"].as_str(),
+            ) {
+                (Some(lbl), Some(aid)) => format!("{lbl} ({aid})"),
+                (Some(lbl), None) => lbl.to_string(),
+                (None, Some(aid)) => aid.to_string(),
+                (None, None) => "profile".to_string(),
+            }
+        };
+        let target = match (
+            result["target_account_label"].as_str(),
+            result["target_account_id"].as_str(),
+        ) {
+            (Some(lbl), Some(aid)) => format!("{lbl} ({aid})"),
+            (Some(lbl), None) => lbl.to_string(),
+            (None, Some(aid)) => aid.to_string(),
+            (None, None) => "?".to_string(),
+        };
+        let already = result["already_present"].as_bool().unwrap_or(false);
+        let brain_files = result["copied_brain_files"].as_u64().unwrap_or(0);
+        let annotations = result["copied_annotations"].as_bool().unwrap_or(false);
+        if plain {
+            let _ = writeln!(
+                out,
+                "{}\t{}\t{}\t{}\t{}\t{}",
+                cid,
+                source,
+                target,
+                if already { "already_present" } else { "copied" },
+                brain_files,
+                annotations,
+            );
+            return out;
+        }
+        if already {
+            let _ = writeln!(
+                out,
+                "Conversation {} already present in {} (source: {}).",
+                cid, target, source
+            );
+        } else {
+            let _ = writeln!(
+                out,
+                "Copied conversation {} from {} to {} (brain files: {}, annotations: {}).",
+                cid, source, target, brain_files, annotations
+            );
+        }
+        return out;
+    }
+
+    // Accounts list
+    if let Some(accounts) = result.get("accounts").and_then(|a| a.as_array()) {
+        if accounts.is_empty() {
+            if !plain {
+                let _ = writeln!(out, "No accounts.");
+            }
+            return out;
+        }
+        if plain {
+            for a in accounts {
+                let _ = writeln!(
+                    out,
+                    "{}\t{}\t{}\t{}\t{}",
+                    a["id"]
+                        .as_str()
+                        .or_else(|| a["account_id"].as_str())
+                        .unwrap_or("?"),
+                    a["state"].as_str().unwrap_or("?"),
+                    a["provider"].as_str().unwrap_or("?"),
+                    a["concurrency_cap"].as_u64().unwrap_or(0),
+                    a["label"].as_str().unwrap_or("?"),
+                );
+            }
+            return out;
+        }
+        let _ = writeln!(
+            out,
+            "{:<26}  {:<12}  {:<14}  {:<4}  LABEL",
+            "ACCOUNT ID", "STATE", "PROVIDER", "CAP"
+        );
+        let _ = writeln!(out, "{}", "-".repeat(80));
+        for a in accounts {
+            let _ = writeln!(
+                out,
+                "{:<26}  {:<12}  {:<14}  {:<4}  {}",
+                a["id"]
+                    .as_str()
+                    .or_else(|| a["account_id"].as_str())
+                    .unwrap_or("?"),
+                a["state"].as_str().unwrap_or("?"),
+                a["provider"].as_str().unwrap_or("?"),
+                a["concurrency_cap"].as_u64().unwrap_or(0),
+                a["label"].as_str().unwrap_or("?"),
+            );
+        }
+        return out;
+    }
+
+    // Projects list
+    if let Some(projects) = result.get("projects").and_then(|p| p.as_array()) {
+        if projects.is_empty() {
+            if !plain {
+                let _ = writeln!(out, "No projects.");
+            }
+            return out;
+        }
+        if plain {
+            for p in projects {
+                let _ = writeln!(
+                    out,
+                    "{}\t{}\t{}",
+                    p["id"].as_str().unwrap_or("?"),
+                    p["name"].as_str().unwrap_or("?"),
+                    p["repo_path"].as_str().unwrap_or("?"),
+                );
+            }
+            return out;
+        }
+        let _ = writeln!(out, "{:<26}  {:<20}  REPO", "PROJECT ID", "NAME");
+        let _ = writeln!(out, "{}", "-".repeat(80));
+        for p in projects {
+            let _ = writeln!(
+                out,
+                "{:<26}  {:<20}  {}",
+                p["id"].as_str().unwrap_or("?"),
+                p["name"].as_str().unwrap_or("?"),
+                p["repo_path"].as_str().unwrap_or("?"),
+            );
+        }
+        return out;
+    }
+
+    // Workspaces list (project.workspaces)
+    if let Some(workspaces) = result.get("workspaces").and_then(|w| w.as_array()) {
+        if workspaces.is_empty() {
+            if !plain {
+                let _ = writeln!(out, "No workspaces.");
+            }
+            return out;
+        }
+        if plain {
+            for w in workspaces {
+                let _ = writeln!(
+                    out,
+                    "{}\t{}\t{}\t{}\t{}",
+                    w["id"].as_str().unwrap_or("?"),
+                    w["kind"].as_str().unwrap_or("?"),
+                    w["branch"].as_str().unwrap_or("-"),
+                    w["session_id"].as_str().unwrap_or("-"),
+                    w["path"].as_str().unwrap_or("?"),
+                );
+            }
+            return out;
+        }
+        let _ = writeln!(
+            out,
+            "{:<26}  {:<10}  {:<20}  {:<26}  PATH",
+            "WORKSPACE ID", "KIND", "BRANCH", "SESSION ID"
+        );
+        let _ = writeln!(out, "{}", "-".repeat(104));
+        for w in workspaces {
+            let _ = writeln!(
+                out,
+                "{:<26}  {:<10}  {:<20}  {:<26}  {}",
+                w["id"].as_str().unwrap_or("?"),
+                w["kind"].as_str().unwrap_or("?"),
+                w["branch"].as_str().unwrap_or("-"),
+                w["session_id"].as_str().unwrap_or("-"),
+                w["path"].as_str().unwrap_or("?"),
+            );
+        }
+        return out;
+    }
+
+    // Interactions list
+    if let Some(interactions) = result.get("interactions").and_then(|i| i.as_array()) {
+        if interactions.is_empty() {
+            if !plain {
+                let _ = writeln!(out, "No interactions.");
+            }
+            return out;
+        }
+        if plain {
+            for i in interactions {
+                let details = i["tool_name"]
+                    .as_str()
+                    .or_else(|| i["prompt"].as_str())
+                    .unwrap_or("");
+                let _ = writeln!(
+                    out,
+                    "{}\t{}\t{}\t{}\t{}",
+                    i["id"].as_str().unwrap_or("?"),
+                    i["session_id"].as_str().unwrap_or("?"),
+                    i["kind"].as_str().unwrap_or("?"),
+                    i["state"].as_str().unwrap_or("?"),
+                    details,
+                );
+            }
+            return out;
+        }
+        let _ = writeln!(
+            out,
+            "{:<26}  {:<26}  {:<16}  {:<14}  DETAILS",
+            "INTERACTION ID", "SESSION ID", "KIND", "STATE"
+        );
+        let _ = writeln!(out, "{}", "-".repeat(100));
+        for i in interactions {
+            let details = i["tool_name"]
+                .as_str()
+                .or_else(|| i["prompt"].as_str())
+                .unwrap_or("");
+            let _ = writeln!(
+                out,
+                "{:<26}  {:<26}  {:<16}  {:<14}  {}",
+                i["id"].as_str().unwrap_or("?"),
+                i["session_id"].as_str().unwrap_or("?"),
+                i["kind"].as_str().unwrap_or("?"),
+                i["state"].as_str().unwrap_or("?"),
+                details,
+            );
+        }
+        return out;
+    }
+
+    // Policies list
+    if let Some(policies) = result.get("policies").and_then(|p| p.as_array()) {
+        if policies.is_empty() {
+            if !plain {
+                let _ = writeln!(out, "No policies.");
+            }
+            return out;
+        }
+        if plain {
+            for p in policies {
+                let _ = writeln!(
+                    out,
+                    "{}\t{}\t{}\t{}\t{}",
+                    p["id"].as_str().unwrap_or("?"),
+                    p["priority"].as_i64().unwrap_or(0),
+                    p["decision"].as_str().unwrap_or("?"),
+                    p["scope"].as_str().unwrap_or("?"),
+                    p["name"].as_str().unwrap_or("?"),
+                );
+            }
+            return out;
+        }
+        let _ = writeln!(
+            out,
+            "{:<26}  {:<8}  {:<12}  {:<14}  NAME",
+            "POLICY ID", "PRIORITY", "DECISION", "SCOPE"
+        );
+        let _ = writeln!(out, "{}", "-".repeat(80));
+        for p in policies {
+            let _ = writeln!(
+                out,
+                "{:<26}  {:<8}  {:<12}  {:<14}  {}",
+                p["id"].as_str().unwrap_or("?"),
+                p["priority"].as_i64().unwrap_or(0),
+                p["decision"].as_str().unwrap_or("?"),
+                p["scope"].as_str().unwrap_or("?"),
+                p["name"].as_str().unwrap_or("?"),
+            );
+        }
+        return out;
+    }
+
+    // Presets list
+    if let Some(presets) = result.get("presets").and_then(|p| p.as_array()) {
+        if presets.is_empty() {
+            if !plain {
+                let _ = writeln!(out, "No presets.");
+            }
+            return out;
+        }
+        if plain {
+            for p in presets {
+                let sb = p
+                    .get("sandbox")
+                    .and_then(|s| s.get("enabled"))
+                    .and_then(|b| b.as_bool())
+                    .unwrap_or(false);
+                let _ = writeln!(
+                    out,
+                    "{}\t{}\t{}\t{}\t{}",
+                    p["name"].as_str().unwrap_or("?"),
+                    p["agent_type"].as_str().unwrap_or("?"),
+                    p["execution_mode"].as_str().unwrap_or("default"),
+                    if sb { "sandbox" } else { "off" },
+                    p["description"].as_str().unwrap_or(""),
+                );
+            }
+            return out;
+        }
+        let _ = writeln!(
+            out,
+            "{:<20}  {:<10}  {:<14}  {:<8}  DESCRIPTION",
+            "NAME", "AGENT", "EXEC MODE", "SANDBOX"
+        );
+        let _ = writeln!(out, "{}", "-".repeat(86));
+        for p in presets {
+            let sb = p
+                .get("sandbox")
+                .and_then(|s| s.get("enabled"))
+                .and_then(|b| b.as_bool())
+                .unwrap_or(false);
+            let _ = writeln!(
+                out,
+                "{:<20}  {:<10}  {:<14}  {:<8}  {}",
+                p["name"].as_str().unwrap_or("?"),
+                p["agent_type"].as_str().unwrap_or("?"),
+                p["execution_mode"].as_str().unwrap_or("default"),
+                if sb { "enabled" } else { "off" },
+                p["description"].as_str().unwrap_or(""),
+            );
+        }
+        return out;
+    }
+
+    // Events list (events.query)
+    if let Some(events) = result.get("events").and_then(|e| e.as_array()) {
+        if events.is_empty() {
+            if !plain {
+                let _ = writeln!(out, "No events.");
+            }
+            return out;
+        }
+        if plain {
+            for e in events {
+                let _ = writeln!(
+                    out,
+                    "{}\t{}\t{}\t{}\t{}",
+                    e["seq"].as_u64().unwrap_or(0),
+                    e["timestamp"].as_str().unwrap_or("?"),
+                    e["kind"].as_str().unwrap_or("?"),
+                    e["session_id"].as_str().unwrap_or("-"),
+                    e["triggered_by"].as_str().unwrap_or("?"),
+                );
+            }
+            return out;
+        }
+        let _ = writeln!(
+            out,
+            "{:<8}  {:<24}  {:<26}  {:<26}  TRIGGERED BY",
+            "SEQ", "TIMESTAMP", "KIND", "SESSION ID"
+        );
+        let _ = writeln!(out, "{}", "-".repeat(104));
+        for e in events {
+            let _ = writeln!(
+                out,
+                "{:<8}  {:<24}  {:<26}  {:<26}  {}",
+                e["seq"].as_u64().unwrap_or(0),
+                e["timestamp"].as_str().unwrap_or("?"),
+                e["kind"].as_str().unwrap_or("?"),
+                e["session_id"].as_str().unwrap_or("-"),
+                e["triggered_by"].as_str().unwrap_or("?"),
+            );
+        }
+        return out;
+    }
+
+    // Audit entries list
+    if let Some(entries) = result.get("audit_entries").and_then(|e| e.as_array()) {
+        if entries.is_empty() {
+            if !plain {
+                let _ = writeln!(out, "No audit entries.");
+            }
+            return out;
+        }
+        if plain {
+            for e in entries {
+                let _ = writeln!(
+                    out,
+                    "{}\t{}\t{}\t{}",
+                    e["timestamp"].as_str().unwrap_or("?"),
+                    e["actor"].as_str().unwrap_or("?"),
+                    e["action"].as_str().unwrap_or("?"),
+                    e["rationale"].as_str().unwrap_or(""),
+                );
+            }
+            return out;
+        }
+        let _ = writeln!(
+            out,
+            "{:<24}  {:<20}  {:<14}  RATIONALE",
+            "TIMESTAMP", "ACTOR", "ACTION"
+        );
+        let _ = writeln!(out, "{}", "-".repeat(80));
+        for e in entries {
+            let _ = writeln!(
+                out,
+                "{:<24}  {:<20}  {:<14}  {}",
+                e["timestamp"].as_str().unwrap_or("?"),
+                e["actor"].as_str().unwrap_or("?"),
+                e["action"].as_str().unwrap_or("?"),
+                e["rationale"].as_str().unwrap_or(""),
+            );
+        }
+        return out;
+    }
+
+    let _ = writeln!(
+        out,
+        "{}",
+        serde_json::to_string_pretty(result).unwrap_or_default()
+    );
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cli_parses_global_flags_in_trailing_positions() {
+        let cli = Cli::try_parse_from(["ac", "session", "list", "--plain"]).unwrap();
+        assert!(cli.plain);
+        assert!(!cli.json);
+
+        let cli = Cli::try_parse_from(["ac", "session", "list", "-p"]).unwrap();
+        assert!(cli.plain);
+
+        let cli = Cli::try_parse_from(["ac", "doctor", "--json"]).unwrap();
+        assert!(cli.json);
+
+        let cli = Cli::try_parse_from(["ac", "status", "--socket", "/tmp/custom.sock", "--json"])
+            .unwrap();
+        assert_eq!(cli.socket, Some(PathBuf::from("/tmp/custom.sock")));
+        assert!(cli.json);
+    }
+
+    #[test]
+    fn cli_parses_conversation_and_from_account_flags() {
+        let cli = Cli::try_parse_from(["ac", "conversation", "list", "--account", "Work"]).unwrap();
+        match cli.command {
+            Commands::Conversation(ConversationCmd::List { account }) => {
+                assert_eq!(account.as_deref(), Some("Work"));
+            }
+            _ => panic!("expected conversation list"),
+        }
+
+        for alias in ["show", "history", "view"] {
+            let cli = Cli::try_parse_from([
+                "ac",
+                "conversation",
+                alias,
+                "cid-1",
+                "--account",
+                "AcctA",
+                "--limit",
+                "5",
+            ])
+            .unwrap();
+            let (cmd, params) = build_request(&cli.command).unwrap();
+            assert_eq!(cmd, "conversation.show");
+            assert_eq!(params["conversation_id"], "cid-1");
+            assert_eq!(params["account_id"], "AcctA");
+            assert_eq!(params["limit"], 5);
+        }
+
+        for alias in ["copy", "share", "import"] {
+            let cli = Cli::try_parse_from([
+                "ac",
+                "conversation",
+                alias,
+                "cid-2",
+                "--from",
+                "Src",
+                "--to",
+                "Dst",
+                "--overwrite",
+            ])
+            .unwrap();
+            let (cmd, params) = build_request(&cli.command).unwrap();
+            assert_eq!(cmd, "conversation.copy");
+            assert_eq!(params["conversation_id"], "cid-2");
+            assert_eq!(params["source_account_id"], "Src");
+            assert_eq!(params["target_account_id"], "Dst");
+            assert_eq!(params["overwrite"], true);
+        }
+
+        let cli = Cli::try_parse_from([
+            "ac",
+            "session",
+            "run",
+            "--task",
+            "Resume task",
+            "--account-id",
+            "Tgt",
+            "-c",
+            "cid-9",
+            "--from-account",
+            "Src",
+            "--working-dir",
+            "relative/path",
+        ])
+        .unwrap();
+        let (cmd, params) = build_request(&cli.command).unwrap();
+        assert_eq!(cmd, "session.create_and_start");
+        assert_eq!(params["source_account_id"], "Src");
+        assert_eq!(params["conversation_id"], "cid-9");
+        // Relative working_dir MUST remain unexpanded so daemon ValidationError catches it
+        assert_eq!(params["working_dir"], "relative/path");
+    }
+
+    #[test]
+    fn expand_tilde_only_expands_tilde_prefixes() {
+        let home = ac_core::platform::paths::home_dir();
+        assert_eq!(
+            expand_tilde_working_dir("~"),
+            home.to_string_lossy().as_ref()
+        );
+        assert_eq!(
+            expand_tilde_working_dir("~/"),
+            home.to_string_lossy().as_ref()
+        );
+        assert_eq!(
+            expand_tilde_working_dir("~/repo"),
+            home.join("repo").to_string_lossy().as_ref()
+        );
+        assert_eq!(
+            expand_tilde_working_dir("relative/subdir"),
+            "relative/subdir"
+        );
+        assert_eq!(expand_tilde_working_dir("./local"), "./local");
+        assert_eq!(expand_tilde_working_dir("/abs/path"), "/abs/path");
+    }
+
+    #[test]
+    fn cli_command_debug_assert_has_no_conflicts() {
+        use clap::CommandFactory;
+        Cli::command().debug_assert();
+    }
+
+    #[test]
+    fn policy_upsert_rejects_malformed_conditions_json() {
+        let cli = Cli::try_parse_from([
+            "ac",
+            "policy",
+            "upsert",
+            "--name",
+            "BadRule",
+            "--decision",
+            "allow",
+            "--conditions",
+            "{not valid json",
+        ])
+        .unwrap();
+        let err = build_request(&cli.command).expect_err("malformed JSON must error");
+        let msg = format!("{err:#}");
+        assert!(msg.contains("Invalid --conditions JSON"), "got: {msg}");
+
+        let cli_non_arr = Cli::try_parse_from([
+            "ac",
+            "policy",
+            "upsert",
+            "--name",
+            "BadRule2",
+            "--decision",
+            "allow",
+            "--conditions",
+            "{\"tool\":\"x\"}",
+        ])
+        .unwrap();
+        let err = build_request(&cli_non_arr.command).expect_err("non-array JSON must error");
+        assert!(format!("{err:#}").contains("expected a JSON array"));
+    }
+
+    #[test]
+    fn format_response_renders_events_and_workspaces_in_human_and_plain_modes() {
+        let ev_resp = ApiResponse::ok(
+            "1",
+            json!({
+                "events": [{
+                    "seq": 42,
+                    "timestamp": "2026-12-15T12:00:00Z",
+                    "kind": "session_started",
+                    "session_id": "01SESS",
+                    "triggered_by": "system"
+                }]
+            }),
+        );
+        let human_ev = format_response(&ev_resp, false);
+        assert!(human_ev.contains("SEQ"));
+        assert!(human_ev.contains("session_started"));
+        assert!(human_ev.contains("01SESS"));
+
+        let plain_ev = format_response(&ev_resp, true);
+        assert_eq!(
+            plain_ev.trim(),
+            "42\t2026-12-15T12:00:00Z\tsession_started\t01SESS\tsystem"
+        );
+
+        let empty_ev = ApiResponse::ok("2", json!({ "events": [] }));
+        assert_eq!(format_response(&empty_ev, false).trim(), "No events.");
+        assert_eq!(format_response(&empty_ev, true), "");
+
+        let ws_resp = ApiResponse::ok(
+            "3",
+            json!({
+                "workspaces": [{
+                    "id": "01WS",
+                    "kind": "worktree",
+                    "branch": "ac/feat",
+                    "session_id": "01SESS",
+                    "path": "/tmp/ws"
+                }]
+            }),
+        );
+        let human_ws = format_response(&ws_resp, false);
+        assert!(human_ws.contains("WORKSPACE ID"));
+        assert!(human_ws.contains("worktree"));
+        assert!(human_ws.contains("/tmp/ws"));
+
+        let plain_ws = format_response(&ws_resp, true);
+        assert_eq!(plain_ws.trim(), "01WS\tworktree\tac/feat\t01SESS\t/tmp/ws");
+
+        let empty_ws = ApiResponse::ok("4", json!({ "workspaces": [] }));
+        assert_eq!(format_response(&empty_ws, false).trim(), "No workspaces.");
+        assert_eq!(format_response(&empty_ws, true), "");
     }
 }

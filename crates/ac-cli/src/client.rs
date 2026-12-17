@@ -1,18 +1,61 @@
 //! Client for interacting with the Agent Control daemon over Unix domain socket.
 
+use ac_core::{
+    platform::ipc::{split_stream, IpcStream},
+    types::{
+        Account, AgentEvent, AgentSession, ApiRequest, ApiResponse, Id, Project, SubscriptionFilter,
+    },
+};
 use anyhow::{Context, Result};
 use serde_json::json;
 use std::{path::PathBuf, time::Duration};
 use tokio::{
     io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
-    net::UnixStream,
     sync::mpsc,
 };
 use tracing::debug;
 
-use ac_core::types::{
-    Account, AgentEvent, AgentSession, ApiRequest, ApiResponse, Id, Project, SubscriptionFilter,
-};
+/// Resolve the daemon socket path from CLI flag, `AC_SOCKET`, `AC_CONFIG`/`config.toml`,
+/// or `Config::default().socket_path`, ignoring empty strings.
+pub fn resolve_socket_path(cli_socket: Option<PathBuf>) -> Result<PathBuf> {
+    let env_socket = std::env::var("AC_SOCKET").ok();
+    let env_config = std::env::var("AC_CONFIG").ok();
+    resolve_socket_path_from(cli_socket, env_socket.as_deref(), env_config.as_deref())
+}
+
+fn resolve_socket_path_from(
+    cli_socket: Option<PathBuf>,
+    env_socket: Option<&str>,
+    env_config: Option<&str>,
+) -> Result<PathBuf> {
+    if let Some(p) = cli_socket.filter(|p| !p.as_os_str().is_empty()) {
+        return Ok(p);
+    }
+    if let Some(s) = env_socket.map(str::trim).filter(|s| !s.is_empty()) {
+        return Ok(PathBuf::from(s));
+    }
+    let config_path = env_config
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| ac_core::platform::paths::config_dir().join("config.toml"));
+    let cfg = ac_core::config::Config::load_if_exists(&config_path)?;
+    Ok(cfg.socket_path)
+}
+
+fn build_daemon_spawn_command(
+    candidate: &std::path::Path,
+    socket_path: &std::path::Path,
+) -> std::process::Command {
+    let mut cmd = std::process::Command::new(candidate);
+    cmd.arg("--socket")
+        .arg(socket_path)
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .stdin(std::process::Stdio::null());
+    ac_core::platform::process::configure_detached_daemon(&mut cmd);
+    cmd
+}
 
 #[derive(Debug, Clone)]
 pub struct DaemonClient {
@@ -25,15 +68,14 @@ impl DaemonClient {
     }
 
     pub fn default_client() -> Self {
-        let path = std::env::var("AC_SOCKET")
-            .map(PathBuf::from)
+        let path = resolve_socket_path(None)
             .unwrap_or_else(|_| ac_core::config::Config::default().socket_path);
         Self::new(path)
     }
 
     /// Check if the daemon is currently reachable.
     pub async fn is_running(&self) -> bool {
-        UnixStream::connect(&self.socket_path).await.is_ok()
+        IpcStream::connect(&self.socket_path).await.is_ok()
     }
 
     /// Ensure the daemon is running, attempting to start it in the background if not.
@@ -43,31 +85,20 @@ impl DaemonClient {
         }
 
         // Attempt to find agentcontrold
+        let daemon_bin_name = format!("agentcontrold{}", std::env::consts::EXE_SUFFIX);
         let mut candidates = Vec::new();
         if let Ok(exe) = std::env::current_exe() {
             if let Some(parent) = exe.parent() {
-                candidates.push(parent.join("agentcontrold"));
+                candidates.push(parent.join(&daemon_bin_name));
             }
         }
-        candidates.push(PathBuf::from("agentcontrold"));
+        candidates.push(PathBuf::from(&daemon_bin_name));
 
         let mut spawned = false;
         for candidate in candidates {
-            if candidate.is_file() || candidate.as_os_str() == "agentcontrold" {
+            if candidate.is_file() || candidate.as_os_str() == daemon_bin_name.as_str() {
                 debug!("Attempting to spawn daemon: {}", candidate.display());
-                let mut cmd = std::process::Command::new(&candidate);
-                cmd.stdout(std::process::Stdio::null())
-                    .stderr(std::process::Stdio::null())
-                    .stdin(std::process::Stdio::null());
-                #[cfg(unix)]
-                unsafe {
-                    use std::os::unix::process::CommandExt;
-                    cmd.pre_exec(|| {
-                        libc::setsid();
-                        libc::signal(libc::SIGHUP, libc::SIG_IGN);
-                        Ok(())
-                    });
-                }
+                let mut cmd = build_daemon_spawn_command(&candidate, &self.socket_path);
                 if let Ok(child) = cmd.spawn() {
                     std::mem::forget(child); // Let it run as an independent daemon process
                     spawned = true;
@@ -98,11 +129,11 @@ impl DaemonClient {
 
     /// Send a request and wait for a response.
     pub async fn send_command(&self, cmd: &str, params: serde_json::Value) -> Result<ApiResponse> {
-        let stream = UnixStream::connect(&self.socket_path)
+        let stream = IpcStream::connect(&self.socket_path)
             .await
             .with_context(|| format!("connecting to daemon at {}", self.socket_path.display()))?;
 
-        let (read_half, mut write_half) = stream.into_split();
+        let (read_half, mut write_half) = split_stream(stream);
         let req = ApiRequest {
             v: 1,
             id: ulid::Ulid::new().to_string(),
@@ -491,11 +522,11 @@ impl DaemonClient {
         &self,
         session_id: Option<Id>,
     ) -> Result<mpsc::Receiver<AgentEvent>> {
-        let stream = UnixStream::connect(&self.socket_path)
+        let stream = IpcStream::connect(&self.socket_path)
             .await
             .with_context(|| format!("connecting to daemon at {}", self.socket_path.display()))?;
 
-        let (read_half, mut write_half) = stream.into_split();
+        let (read_half, mut write_half) = split_stream(stream);
         let filter = SubscriptionFilter {
             session_id,
             ..Default::default()
@@ -512,22 +543,172 @@ impl DaemonClient {
         line.push('\n');
         write_half.write_all(line.as_bytes()).await?;
 
+        let reader = BufReader::new(read_half);
+        let mut lines = reader.lines();
+
+        // Read and validate the initial ApiResponse acknowledgement line.
+        let ack_line = loop {
+            match lines.next_line().await? {
+                Some(l) if l.trim().is_empty() => continue,
+                Some(l) => break l,
+                None => anyhow::bail!("Daemon closed connection before acknowledging subscription"),
+            }
+        };
+        let ack: ApiResponse = serde_json::from_str(&ack_line)
+            .context("Failed to parse subscription acknowledgement")?;
+        if !ack.ok {
+            let msg = ack
+                .error
+                .map(|e| e.message)
+                .unwrap_or_else(|| "Unknown error".into());
+            anyhow::bail!("Failed to subscribe to events: {msg}");
+        }
+
         let (tx, rx) = mpsc::channel(256);
         tokio::spawn(async move {
-            let reader = BufReader::new(read_half);
-            let mut lines = reader.lines();
+            let _write_half = write_half;
             while let Ok(Some(line)) = lines.next_line().await {
                 if line.trim().is_empty() {
                     continue;
                 }
-                if let Ok(event) = serde_json::from_str::<AgentEvent>(&line) {
-                    if tx.send(event).await.is_err() {
-                        break;
+                if let Ok(val) = serde_json::from_str::<serde_json::Value>(&line) {
+                    let event_opt = val
+                        .get("event")
+                        .and_then(|ev| serde_json::from_value::<AgentEvent>(ev.clone()).ok())
+                        .or_else(|| serde_json::from_value::<AgentEvent>(val).ok());
+                    if let Some(event) = event_opt {
+                        if tx.send(event).await.is_err() {
+                            break;
+                        }
                     }
                 }
             }
         });
 
         Ok(rx)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ac_core::{
+        platform::ipc::IpcListener,
+        types::{ApiResponse, EventKind},
+    };
+    use tempfile::tempdir;
+
+    #[tokio::test]
+    async fn subscribe_events_skips_ack_and_unwraps_event_envelope() {
+        let tmp = tempdir().unwrap();
+        let sock = tmp.path().join("sub_test.sock");
+        let mut listener = IpcListener::bind(&sock).unwrap();
+
+        let expected_event = AgentEvent::new(
+            EventKind::SessionCreated,
+            Some(Id::from("01TESTSESSION")),
+            json!({"task": "hello"}),
+            "system",
+        );
+        let event_clone = expected_event.clone();
+
+        let server_task = tokio::spawn(async move {
+            let stream = listener.accept().await.unwrap();
+            let (read_half, mut write_half) = split_stream(stream);
+            let mut reader = BufReader::new(read_half).lines();
+            let req_line = reader.next_line().await.unwrap().unwrap();
+            let req: ApiRequest = serde_json::from_str(&req_line).unwrap();
+            assert_eq!(req.cmd, "events.subscribe");
+
+            // Initial ack line + blank line + wrapped event line
+            let ack = serde_json::to_string(&ApiResponse::ok(&req.id, json!({}))).unwrap();
+            let wrapped = serde_json::to_string(&json!({
+                "v": 1,
+                "event": event_clone,
+            }))
+            .unwrap();
+            write_half
+                .write_all(format!("{ack}\n\n{wrapped}\n").as_bytes())
+                .await
+                .unwrap();
+        });
+
+        let client = DaemonClient::new(sock);
+        let mut rx = client
+            .subscribe_events(None)
+            .await
+            .expect("subscribe_events must succeed on ok ack");
+
+        let received = tokio::time::timeout(Duration::from_secs(2), rx.recv())
+            .await
+            .expect("timed out waiting for event")
+            .expect("channel must receive unwrapped event");
+        assert_eq!(received.id, expected_event.id);
+        assert_eq!(received.kind, EventKind::SessionCreated);
+        assert_eq!(received.session_id, Some(Id::from("01TESTSESSION")));
+
+        server_task.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn subscribe_events_returns_error_when_ack_not_ok() {
+        let tmp = tempdir().unwrap();
+        let sock = tmp.path().join("sub_err.sock");
+        let mut listener = IpcListener::bind(&sock).unwrap();
+
+        let server_task = tokio::spawn(async move {
+            let stream = listener.accept().await.unwrap();
+            let (read_half, mut write_half) = split_stream(stream);
+            let mut reader = BufReader::new(read_half).lines();
+            let req_line = reader.next_line().await.unwrap().unwrap();
+            let req: ApiRequest = serde_json::from_str(&req_line).unwrap();
+
+            let err_ack =
+                serde_json::to_string(&ApiResponse::err(&req.id, "PermissionDenied", "denied"))
+                    .unwrap();
+            write_half
+                .write_all(format!("{err_ack}\n").as_bytes())
+                .await
+                .unwrap();
+        });
+
+        let client = DaemonClient::new(sock);
+        let err = client
+            .subscribe_events(None)
+            .await
+            .expect_err("ok:false ack must fail subscribe_events");
+        let msg = format!("{err:#}");
+        assert!(msg.contains("denied"), "unexpected error: {msg}");
+
+        server_task.await.unwrap();
+    }
+
+    #[test]
+    fn build_daemon_spawn_command_passes_custom_socket() {
+        let cmd = build_daemon_spawn_command(
+            std::path::Path::new("/usr/local/bin/agentcontrold"),
+            std::path::Path::new("/tmp/custom.sock"),
+        );
+        let args: Vec<&std::ffi::OsStr> = cmd.get_args().collect();
+        assert_eq!(args, vec!["--socket", "/tmp/custom.sock"]);
+    }
+
+    #[test]
+    fn resolve_socket_path_ignores_empty_ac_socket_and_uses_config() {
+        let dir = tempdir().unwrap();
+        let cfg_path = dir.path().join("config.toml");
+        std::fs::write(&cfg_path, "socket_path = \"/tmp/from-config.sock\"\n").unwrap();
+
+        let resolved =
+            resolve_socket_path_from(None, Some(""), Some(cfg_path.to_str().unwrap())).unwrap();
+        assert_eq!(resolved, PathBuf::from("/tmp/from-config.sock"));
+
+        let explicit = resolve_socket_path_from(
+            Some(PathBuf::from("/tmp/from-cli.sock")),
+            Some(""),
+            Some(cfg_path.to_str().unwrap()),
+        )
+        .unwrap();
+        assert_eq!(explicit, PathBuf::from("/tmp/from-cli.sock"));
     }
 }

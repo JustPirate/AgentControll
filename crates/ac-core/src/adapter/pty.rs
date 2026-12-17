@@ -12,7 +12,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use anyhow::{bail, Context, Result};
-use portable_pty::{CommandBuilder, NativePtySystem, PtySize, PtySystem};
+use portable_pty::{NativePtySystem, PtySize, PtySystem};
 use regex::Regex;
 use tokio::sync::mpsc;
 use tracing::{debug, trace, warn};
@@ -29,6 +29,7 @@ pub enum PtyPatternKind {
     ApprovalRequested { tool_name: Option<String> },
     QuestionRaised,
     RateLimitSignal { back_off_secs: Option<u64> },
+    QuotaExhausted { reason: Option<String> },
     Completed { summary: Option<String> },
 }
 
@@ -55,16 +56,19 @@ pub struct PtyConfig {
     /// Inherited environment variables to remove from the child.
     pub env_remove: Vec<String>,
     pub patterns: Vec<PtyPatternRule>,
+    /// Optional fallback host sandbox policy (overridden by `launch.sandbox_policy`).
+    pub sandbox_policy: Option<crate::sandbox::SandboxPolicy>,
 }
 
 impl Default for PtyConfig {
     fn default() -> Self {
         Self {
-            program: "/bin/sh".into(),
+            program: crate::platform::process::default_shell(),
             args: vec![],
             envs: HashMap::new(),
             env_remove: vec![],
             patterns: vec![],
+            sandbox_policy: None,
         }
     }
 }
@@ -77,7 +81,13 @@ impl PtyConfig {
             envs: HashMap::new(),
             env_remove: vec![],
             patterns: vec![],
+            sandbox_policy: None,
         }
+    }
+
+    pub fn with_sandbox_policy(mut self, policy: crate::sandbox::SandboxPolicy) -> Self {
+        self.sandbox_policy = Some(policy);
+        self
     }
 
     pub fn with_arg(mut self, arg: impl Into<String>) -> Self {
@@ -251,29 +261,43 @@ impl GenericPtyAdapter {
             })
             .context("allocating PTY")?;
 
-        let mut cmd = CommandBuilder::new(&config.program);
-        cmd.args(&config.args);
+        let launch_opts =
+            crate::agy_launch::AgyLaunchOptions::from_agent_config(ctx.agent_config.as_ref());
+        let effective_policy = launch_opts
+            .sandbox_policy
+            .or_else(|| config.sandbox_policy.clone())
+            .unwrap_or_default();
 
-        // Workspace cwd isolation
-        if let Some(ref ws) = ctx.workspace_path {
-            cmd.cwd(ws);
-        }
+        let prepared = crate::sandbox::prepare_pty_command(
+            &effective_policy,
+            ctx,
+            &config.program,
+            &config.args,
+        )?;
+        let mut cmd = prepared.command;
 
-        // Environment variables
+        // Environment variables (strip ambient exclusions first, then apply explicit overrides)
         for k in &config.env_remove {
             cmd.env_remove(k);
         }
         for (k, v) in &config.envs {
             cmd.env(k, v);
         }
+        for (k, v) in &prepared.env_overrides {
+            cmd.env(k, v);
+        }
 
-        let mut child = pair
+        let child = pair
             .slave
             .spawn_command(cmd)
             .context("spawning PTY child process")?;
         drop(pair.slave); // Crucial: close slave in parent so master gets EOF on child exit
 
         let child_pid = child.process_id();
+        let child: Arc<Mutex<Box<dyn portable_pty::Child + Send + Sync>>> =
+            Arc::new(Mutex::new(child));
+        let child_cmd = child.clone();
+        let child_guard = child.clone();
         debug!(
             "PTY spawned {} (pid={:?}, {} arg(s), cwd={:?}, 80x24, env overrides={:?})",
             config.program,
@@ -350,37 +374,55 @@ impl GenericPtyAdapter {
                         .await;
                     }
                     AgentCommand::Pause => {
-                        #[cfg(unix)]
                         if let Some(pid) = child_pid {
-                            unsafe {
-                                libc::kill(pid as i32, libc::SIGSTOP);
+                            match crate::platform::process::pause_process(pid) {
+                                Ok(
+                                    crate::platform::process::ProcessSignalOutcome::Unsupported(
+                                        msg,
+                                    ),
+                                ) => {
+                                    warn!("PTY pause (pid={pid}): {msg}");
+                                }
+                                Err(e) => warn!("PTY pause (pid={pid}) failed: {e}"),
+                                Ok(_) => {}
                             }
                         }
                         let _ = event_tx_cmd.send(AdapterEvent::Paused).await;
                     }
                     AgentCommand::Resume => {
-                        #[cfg(unix)]
                         if let Some(pid) = child_pid {
-                            unsafe {
-                                libc::kill(pid as i32, libc::SIGCONT);
+                            match crate::platform::process::resume_process(pid) {
+                                Ok(
+                                    crate::platform::process::ProcessSignalOutcome::Unsupported(
+                                        msg,
+                                    ),
+                                ) => {
+                                    warn!("PTY resume (pid={pid}): {msg}");
+                                }
+                                Err(e) => warn!("PTY resume (pid={pid}) failed: {e}"),
+                                Ok(_) => {}
                             }
                         }
                         let _ = event_tx_cmd.send(AdapterEvent::Resumed).await;
                     }
-                    AgentCommand::Stop { reason: _ } => {
-                        #[cfg(unix)]
-                        if let Some(pid) = child_pid {
-                            unsafe {
-                                libc::kill(pid as i32, libc::SIGTERM);
-                            }
+                    AgentCommand::Stop { reason } => {
+                        if let Some(ref r) = reason {
+                            tracing::info!("PTY adapter stopping: {r}");
                         }
-                        tokio::time::sleep(Duration::from_millis(300)).await;
-                        #[cfg(unix)]
                         if let Some(pid) = child_pid {
-                            unsafe {
-                                libc::kill(pid as i32, libc::SIGKILL);
-                            }
+                            let _ = crate::platform::process::terminate_process(pid);
                         }
+                        let c = child_cmd.clone();
+                        tokio::spawn(async move {
+                            tokio::time::sleep(Duration::from_millis(300)).await;
+                            let _ = tokio::task::spawn_blocking(move || {
+                                if let Ok(mut guard) = c.lock() {
+                                    let _ = guard.kill();
+                                }
+                            })
+                            .await;
+                        });
+                        break;
                     }
                     AgentCommand::Snapshot => {
                         let _ = event_tx_cmd
@@ -411,6 +453,7 @@ impl GenericPtyAdapter {
             // channel filling up and causing back-pressure.
             let mut buf = [0u8; 8192];
             let mut line_buffer = String::new();
+            let mut matched_offsets: Vec<usize> = vec![0; patterns.len()];
             let mut utf8_carry: Vec<u8> = Vec::new();
             let mut total_bytes: u64 = 0;
             let mut total_chunks: u64 = 0;
@@ -473,7 +516,7 @@ impl GenericPtyAdapter {
                             Ok(()) => {}
                             Err(mpsc::error::TrySendError::Full(_)) => {
                                 let n_dropped = dropped_chunks.fetch_add(1, Ordering::Relaxed) + 1;
-                                if n_dropped == 1 || n_dropped % 50 == 0 {
+                                if n_dropped == 1 || n_dropped.is_multiple_of(50) {
                                     warn!(
                                         "PTY output channel full — dropped {} chunk(s); \
                                          consumer may be too slow",
@@ -489,9 +532,19 @@ impl GenericPtyAdapter {
 
                         line_buffer.push_str(&chunk);
 
-                        // Pattern matching
-                        for rule in &patterns {
-                            if let Some(captures) = rule.pattern.captures(&line_buffer) {
+                        // Pattern matching (scan from each rule's last match end so a single
+                        // occurrence never re-fires on subsequent unrelated PTY chunks)
+                        for (idx, rule) in patterns.iter().enumerate() {
+                            let start = matched_offsets[idx].min(line_buffer.len());
+                            let search_slice = if line_buffer.is_char_boundary(start) {
+                                &line_buffer[start..]
+                            } else {
+                                ""
+                            };
+                            if let Some(captures) = rule.pattern.captures(search_slice) {
+                                if let Some(m) = captures.get(0) {
+                                    matched_offsets[idx] = start + m.end();
+                                }
                                 match &rule.kind {
                                     PtyPatternKind::Ready => {
                                         let _ = event_tx_reader.blocking_send(AdapterEvent::Ready);
@@ -525,6 +578,15 @@ impl GenericPtyAdapter {
                                             },
                                         );
                                     }
+                                    PtyPatternKind::QuotaExhausted { reason } => {
+                                        let matched =
+                                            captures.get(0).map(|m| m.as_str().to_string());
+                                        let _ = event_tx_reader.blocking_send(
+                                            AdapterEvent::QuotaExhausted {
+                                                reason: reason.clone().or(matched),
+                                            },
+                                        );
+                                    }
                                     PtyPatternKind::Completed { summary } => {
                                         let _ = event_tx_reader.blocking_send(
                                             AdapterEvent::Completed {
@@ -546,6 +608,9 @@ impl GenericPtyAdapter {
                             }
                             let keep = line_buffer.split_off(cut);
                             line_buffer = keep;
+                            for off in &mut matched_offsets {
+                                *off = off.saturating_sub(cut);
+                            }
                         }
                     }
                     Err(e) => {
@@ -555,9 +620,20 @@ impl GenericPtyAdapter {
                 }
             }
 
-            // Detect process exit status
+            // Detect process exit status without holding the mutex across blocking wait
             trace!("PTY reader: waiting for child process exit");
-            match child.wait() {
+            let wait_res = loop {
+                let poll = {
+                    let mut guard = child.lock().unwrap_or_else(|e| e.into_inner());
+                    guard.try_wait()
+                };
+                match poll {
+                    Ok(Some(status)) => break Ok(status),
+                    Ok(None) => std::thread::sleep(Duration::from_millis(10)),
+                    Err(e) => break Err(e),
+                }
+            };
+            match wait_res {
                 Ok(status) if status.success() => {
                     let _ = event_tx_reader.blocking_send(AdapterEvent::Completed {
                         summary: Some("PTY process exited normally".into()),
@@ -581,7 +657,7 @@ impl GenericPtyAdapter {
 
         // Drop guard that kills child and terminates threads
         let drop_guard = Box::new(PtyDropGuard {
-            child_pid,
+            child: child_guard,
             cmd_task_abort: cmd_task.abort_handle(),
             _reader_join: Some(reader_thread),
             _dropped_chunks: dropped_for_guard,
@@ -592,7 +668,7 @@ impl GenericPtyAdapter {
 }
 
 struct PtyDropGuard {
-    child_pid: Option<u32>,
+    child: Arc<Mutex<Box<dyn portable_pty::Child + Send + Sync>>>,
     cmd_task_abort: tokio::task::AbortHandle,
     _reader_join: Option<std::thread::JoinHandle<()>>,
     _dropped_chunks: Arc<AtomicU64>,
@@ -608,11 +684,8 @@ impl Drop for PtyDropGuard {
             );
         }
         self.cmd_task_abort.abort();
-        #[cfg(unix)]
-        if let Some(pid) = self.child_pid {
-            unsafe {
-                libc::kill(pid as i32, libc::SIGKILL);
-            }
+        if let Ok(mut guard) = self.child.lock() {
+            let _ = guard.kill();
         }
     }
 }
@@ -738,13 +811,12 @@ mod tests {
         let mut got_crashed = false;
         let start = std::time::Instant::now();
         while start.elapsed() < Duration::from_secs(3) {
-            if let Ok(Some(evt)) = tokio::time::timeout(Duration::from_millis(200), rx.recv()).await
+            if let Ok(Some(AdapterEvent::Crashed { exit_code, .. })) =
+                tokio::time::timeout(Duration::from_millis(200), rx.recv()).await
             {
-                if let AdapterEvent::Crashed { exit_code, .. } = evt {
-                    assert_eq!(exit_code, Some(42));
-                    got_crashed = true;
-                    break;
-                }
+                assert_eq!(exit_code, Some(42));
+                got_crashed = true;
+                break;
             }
         }
         assert!(got_crashed, "should receive Crashed event with status 42");
@@ -817,21 +889,20 @@ mod tests {
         let mut got_approval_req = false;
         let start = std::time::Instant::now();
         while start.elapsed() < Duration::from_secs(3) {
-            if let Ok(Some(evt)) = tokio::time::timeout(Duration::from_millis(200), rx.recv()).await
+            if let Ok(Some(AdapterEvent::ApprovalRequested { tool_name, prompt })) =
+                tokio::time::timeout(Duration::from_millis(200), rx.recv()).await
             {
-                if let AdapterEvent::ApprovalRequested { tool_name, prompt } = evt {
-                    assert_eq!(tool_name, "bash");
-                    assert!(prompt.contains("Do you want to run"));
-                    got_approval_req = true;
-                    // Send response
-                    handle
-                        .send_command(AgentCommand::Respond {
-                            allow: true,
-                            response: Some("yes_sure".into()),
-                        })
-                        .unwrap();
-                    break;
-                }
+                assert_eq!(tool_name, "bash");
+                assert!(prompt.contains("Do you want to run"));
+                got_approval_req = true;
+                // Send response
+                handle
+                    .send_command(AgentCommand::Respond {
+                        allow: true,
+                        response: Some("yes_sure".into()),
+                    })
+                    .unwrap();
+                break;
             }
         }
         assert!(got_approval_req, "should match approval request pattern");
@@ -839,13 +910,12 @@ mod tests {
         // Now verify output contains the answer
         let mut got_answer = false;
         while start.elapsed() < Duration::from_secs(3) {
-            if let Ok(Some(evt)) = tokio::time::timeout(Duration::from_millis(200), rx.recv()).await
+            if let Ok(Some(AdapterEvent::OutputChunk { text, .. })) =
+                tokio::time::timeout(Duration::from_millis(200), rx.recv()).await
             {
-                if let AdapterEvent::OutputChunk { text, .. } = evt {
-                    if text.contains("answer was yes_sure") {
-                        got_answer = true;
-                        break;
-                    }
+                if text.contains("answer was yes_sure") {
+                    got_answer = true;
+                    break;
                 }
             }
         }
@@ -922,13 +992,12 @@ mod tests {
         let mut got_stderr = false;
         let start = std::time::Instant::now();
         while start.elapsed() < Duration::from_secs(3) {
-            if let Ok(Some(evt)) = tokio::time::timeout(Duration::from_millis(200), rx.recv()).await
+            if let Ok(Some(AdapterEvent::OutputChunk { text, .. })) =
+                tokio::time::timeout(Duration::from_millis(200), rx.recv()).await
             {
-                if let AdapterEvent::OutputChunk { text, .. } = evt {
-                    if text.contains("error message on stderr") {
-                        got_stderr = true;
-                        break;
-                    }
+                if text.contains("error message on stderr") {
+                    got_stderr = true;
+                    break;
                 }
             }
         }
@@ -973,10 +1042,10 @@ mod tests {
                             got_question = true;
                         }
                     }
-                    AdapterEvent::RateLimitSignal { back_off_secs } => {
-                        if back_off_secs == Some(30) {
-                            got_rate_limit = true;
-                        }
+                    AdapterEvent::RateLimitSignal {
+                        back_off_secs: Some(30),
+                    } => {
+                        got_rate_limit = true;
                     }
                     _ => {}
                 }
@@ -1005,13 +1074,12 @@ mod tests {
         let mut output = String::new();
         let start = std::time::Instant::now();
         while start.elapsed() < Duration::from_secs(3) {
-            if let Ok(Some(evt)) = tokio::time::timeout(Duration::from_millis(200), rx.recv()).await
+            if let Ok(Some(AdapterEvent::OutputChunk { text, .. })) =
+                tokio::time::timeout(Duration::from_millis(200), rx.recv()).await
             {
-                if let AdapterEvent::OutputChunk { text, .. } = evt {
-                    output.push_str(&text);
-                    if output.contains("42 133") {
-                        break;
-                    }
+                output.push_str(&text);
+                if output.contains("42 133") {
+                    break;
                 }
             }
         }

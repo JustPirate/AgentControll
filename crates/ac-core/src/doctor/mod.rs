@@ -221,7 +221,15 @@ impl Doctor {
         if let Some(ref d) = self.opts.config_dir {
             return d.clone();
         }
-        crate::agy_auth::agentcontrol_config_dir()
+        if let Ok(xdg) = std::env::var("XDG_CONFIG_HOME") {
+            if !xdg.trim().is_empty() {
+                return PathBuf::from(xdg).join("agentcontrol");
+            }
+        }
+        if let Some(ref home) = self.opts.home_dir {
+            return home.join(".config").join("agentcontrol");
+        }
+        crate::platform::paths::config_dir()
     }
 
     /// Resolve effective data directory.
@@ -229,12 +237,15 @@ impl Doctor {
         if let Some(ref d) = self.opts.data_dir {
             return d.clone();
         }
-        std::env::var("XDG_DATA_HOME")
-            .map(|d| PathBuf::from(d).join("agentcontrol"))
-            .unwrap_or_else(|_| {
-                let home = self.home_dir();
-                home.join(".local").join("share").join("agentcontrol")
-            })
+        if let Ok(xdg) = std::env::var("XDG_DATA_HOME") {
+            if !xdg.trim().is_empty() {
+                return PathBuf::from(xdg).join("agentcontrol");
+            }
+        }
+        if let Some(ref home) = self.opts.home_dir {
+            return home.join(".local").join("share").join("agentcontrol");
+        }
+        crate::platform::paths::data_dir()
     }
 
     /// Resolve effective cache directory.
@@ -242,12 +253,15 @@ impl Doctor {
         if let Some(ref d) = self.opts.cache_dir {
             return d.clone();
         }
-        std::env::var("XDG_CACHE_HOME")
-            .map(|d| PathBuf::from(d).join("agentcontrol"))
-            .unwrap_or_else(|_| {
-                let home = self.home_dir();
-                home.join(".cache").join("agentcontrol")
-            })
+        if let Ok(xdg) = std::env::var("XDG_CACHE_HOME") {
+            if !xdg.trim().is_empty() {
+                return PathBuf::from(xdg).join("agentcontrol");
+            }
+        }
+        if let Some(ref home) = self.opts.home_dir {
+            return home.join(".cache").join("agentcontrol");
+        }
+        crate::platform::paths::cache_dir()
     }
 
     /// Resolve effective home directory.
@@ -255,9 +269,7 @@ impl Doctor {
         if let Some(ref d) = self.opts.home_dir {
             return d.clone();
         }
-        std::env::var("HOME")
-            .map(PathBuf::from)
-            .unwrap_or_else(|_| PathBuf::from("/tmp"))
+        crate::platform::paths::home_dir()
     }
 
     /// Resolve effective daemon socket path.
@@ -310,5 +322,25 @@ impl Doctor {
             format::render_human(&report, self.opts.deep)
         };
         (report, output)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn doctor_config_dir_respects_home_dir_and_xdg_config_home() {
+        let home = PathBuf::from("/tmp/custom-home-dir");
+        let doc = Doctor::new(DoctorOpts {
+            home_dir: Some(home.clone()),
+            ..Default::default()
+        });
+        let expected_xdg = std::env::var("XDG_CONFIG_HOME")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .map(|x| PathBuf::from(x).join("agentcontrol"))
+            .unwrap_or_else(|| home.join(".config").join("agentcontrol"));
+        assert_eq!(doc.config_dir(), expected_xdg);
     }
 }

@@ -56,7 +56,7 @@ fn test_fuzz_control_api_wire_parser() {
     for _ in 0..500 {
         deep_json.push_str("{\"a\":");
     }
-    deep_json.push_str("1");
+    deep_json.push('1');
     for _ in 0..500 {
         deep_json.push('}');
     }

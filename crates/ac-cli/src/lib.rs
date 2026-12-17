@@ -3,5 +3,6 @@
 pub mod auth;
 pub mod client;
 pub mod doctor;
+pub mod init;
 pub mod interactive;
 pub mod launcher;

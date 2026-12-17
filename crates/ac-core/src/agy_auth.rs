@@ -15,7 +15,6 @@
 use std::{
     collections::HashMap,
     fs,
-    io::Read,
     path::{Path, PathBuf},
     time::Duration,
 };
@@ -102,17 +101,12 @@ pub type AuthResult<T> = std::result::Result<T, AgyAuthError>;
 // ── Paths ─────────────────────────────────────────────────────────────────────
 
 fn home_dir() -> PathBuf {
-    std::env::var("HOME")
-        .map(PathBuf::from)
-        .unwrap_or_else(|_| PathBuf::from("/tmp"))
+    crate::platform::paths::home_dir()
 }
 
-/// `~/.config/agentcontrol` (honours `XDG_CONFIG_HOME`).
+/// `~/.config/agentcontrol` (honours `XDG_CONFIG_HOME` / Windows `APPDATA`).
 pub fn agentcontrol_config_dir() -> PathBuf {
-    std::env::var("XDG_CONFIG_HOME")
-        .map(PathBuf::from)
-        .unwrap_or_else(|_| home_dir().join(".config"))
-        .join("agentcontrol")
+    crate::platform::paths::config_dir()
 }
 
 pub fn credentials_dir() -> PathBuf {
@@ -146,12 +140,7 @@ fn oauth_client_config_path() -> PathBuf {
 
 fn ensure_private_dir(dir: &Path) -> std::io::Result<()> {
     fs::create_dir_all(dir)?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(dir, fs::Permissions::from_mode(0o700))?;
-    }
-    Ok(())
+    crate::platform::paths::set_private_dir(dir)
 }
 
 /// Atomically write a private (0600) file.
@@ -164,14 +153,7 @@ fn write_private(path: &Path, content: &[u8]) -> std::io::Result<()> {
         ulid::Ulid::new()
     ));
     {
-        let mut opts = fs::OpenOptions::new();
-        opts.write(true).create_new(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            opts.mode(0o600);
-        }
-        let mut f = opts.open(&tmp)?;
+        let mut f = crate::platform::paths::open_private_create_new(&tmp)?;
         std::io::Write::write_all(&mut f, content)?;
         f.sync_all()?;
     }
@@ -216,12 +198,17 @@ impl AgyToken {
             .filter(|s| !s.is_empty())
             .ok_or("response has no refresh token")?;
         let expires_in = v.get("expires_in").and_then(Value::as_i64).unwrap_or(0);
+        let dur = chrono::Duration::try_seconds(expires_in)
+            .ok_or_else(|| "response has invalid expires_in".to_string())?;
+        let expiry = now
+            .checked_add_signed(dur)
+            .ok_or_else(|| "response expires_in overflows timestamp".to_string())?;
         Self::from_native(serde_json::json!({
             "token": {
                 "access_token": access,
                 "token_type": v.get("token_type").and_then(Value::as_str).unwrap_or("Bearer"),
                 "refresh_token": refresh,
-                "expiry": (now + chrono::Duration::seconds(expires_in)).to_rfc3339(),
+                "expiry": expiry.to_rfc3339(),
             },
             "auth_method": "consumer",
             "id_token": v.get("id_token").and_then(Value::as_str).unwrap_or(""),
@@ -521,7 +508,6 @@ const SHARED_AGY_CLI: [&str; 6] = [
     "installation_id",
 ];
 
-#[cfg(unix)]
 fn link_entries(src: &Path, dst: &Path, filter: impl Fn(&str) -> bool) {
     let Ok(entries) = fs::read_dir(src) else {
         return;
@@ -536,15 +522,22 @@ fn link_entries(src: &Path, dst: &Path, filter: impl Fn(&str) -> bool) {
     }
 }
 
+fn link_or_copy_entry(src: &Path, dst: &Path) -> std::io::Result<()> {
+    if src.is_dir() {
+        crate::platform::paths::link_or_copy_dir(src, dst)
+    } else {
+        crate::platform::paths::link_or_copy_file(src, dst)
+    }
+}
+
 /// Link `src` to `dst`, reconciling entries `agy` created in the profile before
-/// they were added to the shared sets. Missing entries are symlinked, real
-/// directories are merged child-by-child, identical or empty files are replaced
-/// by the link, and differing local files are kept as profile overrides.
-#[cfg(unix)]
+/// they were added to the shared sets. Missing entries are linked (or copied on
+/// Windows when symlink privileges are absent), real directories are merged
+/// child-by-child, identical or empty files are replaced by the link, and
+/// differing local files are kept as profile overrides.
 fn share_path(src: &Path, dst: &Path) {
-    use std::os::unix::fs::symlink;
     let Ok(meta) = fs::symlink_metadata(dst) else {
-        let _ = symlink(src, dst);
+        let _ = link_or_copy_entry(src, dst);
         return;
     };
     if meta.file_type().is_symlink() {
@@ -562,10 +555,8 @@ fn share_path(src: &Path, dst: &Path) {
             .unwrap_or(false);
         // A zero-byte file is a placeholder `agy` creates on startup; it carries
         // no local state, so the shared file always wins over it.
-        if identical || meta.len() == 0 {
-            if fs::remove_file(dst).is_ok() {
-                let _ = symlink(src, dst);
-            }
+        if (identical || meta.len() == 0) && fs::remove_file(dst).is_ok() {
+            let _ = crate::platform::paths::link_or_copy_file(src, dst);
         }
         return;
     }
@@ -639,7 +630,6 @@ pub fn sync_profile_back(account_id: &Id, cred_ref: &str) -> AuthResult<bool> {
 
 /// Prepare the isolated profile for an account and return the environment the
 /// `agy` process must run with. Fails (never falls back) on any problem.
-#[cfg(unix)]
 pub fn prepare_profile(account_id: &Id, cred_ref: &str) -> AuthResult<HashMap<String, String>> {
     let (_, file) = load_credential(cred_ref, &account_id.0)?;
     let label = file.label.clone();
@@ -710,6 +700,8 @@ pub fn prepare_profile(account_id: &Id, cred_ref: &str) -> AuthResult<HashMap<St
         envs.insert(var.to_string(), v);
     }
     envs.insert("HOME".into(), home.to_string_lossy().into_owned());
+    #[cfg(windows)]
+    envs.insert("USERPROFILE".into(), home.to_string_lossy().into_owned());
     envs.insert("AGENTCONTROL_ACCOUNT_ID".into(), account_id.0.clone());
     envs.insert("ANTIGRAVITY_ACCOUNT_ID".into(), account_id.0.clone());
     // Invalidate D-Bus session bus so agy bypasses the host desktop keyring
@@ -952,15 +944,14 @@ impl OAuthClient {
 
 /// Locate the real agy binary (honours ANTIGRAVITY_BIN / AGY_BIN, then PATH).
 pub fn find_agy_binary() -> Option<PathBuf> {
-    let p = PathBuf::from(crate::adapter::resolve_real_antigravity_bin());
+    let resolved = crate::adapter::resolve_real_antigravity_bin();
+    let p = PathBuf::from(&resolved);
     if p.is_absolute() {
         return p.is_file().then_some(p);
     }
-    std::env::var_os("PATH").and_then(|paths| {
-        std::env::split_paths(&paths)
-            .map(|d| d.join(&p))
-            .find(|c| c.is_file())
-    })
+    crate::platform::paths::find_executable_in_path(&resolved)
+        .into_iter()
+        .next()
 }
 
 fn http_client() -> AuthResult<reqwest::Client> {
@@ -1046,8 +1037,7 @@ pub fn discard_credential(cred_ref: &str) {
 
 fn random_urlsafe(bytes: usize) -> AuthResult<String> {
     let mut buf = vec![0u8; bytes];
-    fs::File::open("/dev/urandom")
-        .and_then(|mut f| f.read_exact(&mut buf))
+    crate::platform::paths::random_bytes(&mut buf)
         .map_err(|e| AgyAuthError::LoginFailed(format!("no secure randomness available: {e}")))?;
     Ok(base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(buf))
 }
@@ -1159,60 +1149,81 @@ impl BrowserLogin {
                         || target == "/login")
                 {
                     let html = phone_portal_html(&self.auth_url);
-                    let resp = format!(
-                        "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n{html}",
-                        html.len()
-                    );
+                    let resp = html_http_response("200 OK", &html, true);
                     let _ = sock.write_all(resp.as_bytes()).await;
                     let _ = sock.shutdown().await;
                     continue;
                 }
 
-                // Handle mobile submission (/submit)
+                // Handle mobile submission (/submit) — POST only to avoid reflected XSS via GET links
                 if target == "/submit" || target.starts_with("/submit?") {
+                    if method != "POST" {
+                        let resp = "HTTP/1.1 405 Method Not Allowed\r\nAllow: POST\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: 18\r\nX-Content-Type-Options: nosniff\r\nCache-Control: no-store\r\nConnection: close\r\n\r\nMethod Not Allowed";
+                        let _ = sock.write_all(resp.as_bytes()).await;
+                        let _ = sock.shutdown().await;
+                        continue;
+                    }
+                    const MAX_SUBMIT_BODY_BYTES: usize = 64 * 1024;
                     let mut submitted_url = String::new();
-                    if method == "POST" {
-                        let mut body_str = req
-                            .split_once("\r\n\r\n")
-                            .or_else(|| req.split_once("\n\n"))
-                            .map(|(_, b)| b.to_string())
-                            .unwrap_or_default();
-                        let content_len = req
-                            .lines()
-                            .find(|l| l.to_ascii_lowercase().starts_with("content-length:"))
-                            .and_then(|l| l.split_once(':'))
-                            .and_then(|(_, v)| v.trim().parse::<usize>().ok())
-                            .unwrap_or(body_str.len());
-                        if body_str.len() < content_len {
-                            let needed = content_len - body_str.len();
-                            let mut extra = vec![0u8; needed];
-                            if let Ok(Ok(m)) = tokio::time::timeout(Duration::from_secs(3), sock.read(&mut extra)).await {
-                                body_str.push_str(&String::from_utf8_lossy(&extra[..m]));
-                            }
+                    let initial_body = req
+                        .split_once("\r\n\r\n")
+                        .or_else(|| req.split_once("\n\n"))
+                        .map(|(_, b)| b)
+                        .unwrap_or("");
+                    let parsed_len = req
+                        .lines()
+                        .find(|l| l.to_ascii_lowercase().starts_with("content-length:"))
+                        .and_then(|l| l.split_once(':'))
+                        .map(|(_, v)| v.trim().parse::<usize>());
+                    let content_len = match parsed_len {
+                        Some(Ok(len)) => len,
+                        Some(Err(_)) => {
+                            let resp = "HTTP/1.1 400 Bad Request\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: 22\r\nCache-Control: no-store\r\nConnection: close\r\n\r\nInvalid Content-Length";
+                            let _ = sock.write_all(resp.as_bytes()).await;
+                            let _ = sock.shutdown().await;
+                            continue;
                         }
-                        for (k, v) in form_urlencoded::parse(body_str.as_bytes()) {
-                            if k == "url" {
-                                submitted_url = v.into_owned();
+                        None => initial_body.len(),
+                    };
+                    if content_len > MAX_SUBMIT_BODY_BYTES
+                        || initial_body.len() > MAX_SUBMIT_BODY_BYTES
+                    {
+                        let resp = "HTTP/1.1 413 Payload Too Large\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: 17\r\nCache-Control: no-store\r\nConnection: close\r\n\r\nPayload Too Large";
+                        let _ = sock.write_all(resp.as_bytes()).await;
+                        let _ = sock.shutdown().await;
+                        continue;
+                    }
+                    let mut body_bytes = initial_body.as_bytes().to_vec();
+                    if body_bytes.len() < content_len {
+                        let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+                        let mut chunk = [0u8; 4096];
+                        while body_bytes.len() < content_len {
+                            let remaining = content_len - body_bytes.len();
+                            let to_read = remaining.min(chunk.len());
+                            let rem_time =
+                                deadline.saturating_duration_since(tokio::time::Instant::now());
+                            if rem_time.is_zero() {
                                 break;
                             }
-                        }
-                    } else {
-                        let query = target.split_once('?').map(|(_, q)| q).unwrap_or("");
-                        for (k, v) in form_urlencoded::parse(query.as_bytes()) {
-                            if k == "url" {
-                                submitted_url = v.into_owned();
-                                break;
+                            match tokio::time::timeout(rem_time, sock.read(&mut chunk[..to_read]))
+                                .await
+                            {
+                                Ok(Ok(0)) | Ok(Err(_)) | Err(_) => break,
+                                Ok(Ok(m)) => body_bytes.extend_from_slice(&chunk[..m]),
                             }
+                        }
+                    }
+                    for (k, v) in form_urlencoded::parse(&body_bytes) {
+                        if k == "url" {
+                            submitted_url = v.into_owned();
+                            break;
                         }
                     }
 
                     match self.code_from_pasted(&submitted_url) {
                         Ok(code) => {
                             let html = phone_success_html();
-                            let resp = format!(
-                                "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n{html}",
-                                html.len()
-                            );
+                            let resp = html_http_response("200 OK", html, false);
                             let _ = sock.write_all(resp.as_bytes()).await;
                             let _ = sock.shutdown().await;
                             return Ok(code);
@@ -1223,10 +1234,7 @@ impl BrowserLogin {
                                 .replace("Antigravity login failed.\n\nThe account was not added.\n\nReason:\n", "")
                                 .replace('\n', " ");
                             let html = phone_error_html(&sanitize(&reason));
-                            let resp = format!(
-                                "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n{html}",
-                                html.len()
-                            );
+                            let resp = html_http_response("200 OK", &html, false);
                             let _ = sock.write_all(resp.as_bytes()).await;
                             let _ = sock.shutdown().await;
                             continue;
@@ -1238,16 +1246,29 @@ impl BrowserLogin {
                     let _ = sock.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await;
                     continue;
                 }
+                if method != "GET" {
+                    let resp = "HTTP/1.1 405 Method Not Allowed\r\nAllow: GET\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: 18\r\nX-Content-Type-Options: nosniff\r\nCache-Control: no-store\r\nConnection: close\r\n\r\nMethod Not Allowed";
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                    let _ = sock.shutdown().await;
+                    continue;
+                }
+                let cb_query = target.split_once('?').map(|(_, q)| q).unwrap_or("");
+                let has_oauth_param = form_urlencoded::parse(cb_query.as_bytes())
+                    .any(|(k, _)| k == "code" || k == "error");
+                if !has_oauth_param {
+                    let html = phone_error_html("Missing OAuth callback parameters.");
+                    let resp = html_http_response("400 Bad Request", &html, false);
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                    let _ = sock.shutdown().await;
+                    continue;
+                }
                 let result = self.parse_callback(target);
-                let (title, body) = match &result {
-                    Ok(_) => ("Signed in", "Antigravity login received. You can close this window and return to Agent Control."),
-                    Err(_) => ("Login failed", "Antigravity login failed. Return to Agent Control for details."),
+                let (status, title, body) = match &result {
+                    Ok(_) => ("200 OK", "Signed in", "Antigravity login received. You can close this window and return to Agent Control."),
+                    Err(_) => ("400 Bad Request", "Login failed", "Antigravity login failed. Return to Agent Control for details."),
                 };
                 let html = format!("<!DOCTYPE html><html><head><meta charset=\"utf-8\"><title>{title}</title></head><body style=\"font-family:sans-serif;text-align:center;margin-top:15vh\"><h2>{title}</h2><p>{body}</p></body></html>");
-                let resp = format!(
-                    "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n{html}",
-                    html.len()
-                );
+                let resp = html_http_response(status, &html, false);
                 let _ = sock.write_all(resp.as_bytes()).await;
                 let _ = sock.shutdown().await;
                 return result;
@@ -1373,8 +1394,41 @@ fn sanitize(s: &str) -> String {
         .collect()
 }
 
+fn escape_html(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&#x27;"),
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+fn html_http_response(status: &str, body: &str, allow_inline_script: bool) -> String {
+    let script_src = if allow_inline_script {
+        " 'unsafe-inline'"
+    } else {
+        " 'none'"
+    };
+    format!(
+        "HTTP/1.1 {status}\r\n\
+         Content-Type: text/html; charset=utf-8\r\n\
+         Content-Length: {}\r\n\
+         X-Content-Type-Options: nosniff\r\n\
+         Content-Security-Policy: default-src 'none'; style-src 'unsafe-inline'; script-src{script_src}; form-action 'self'; frame-ancestors 'none'\r\n\
+         Cache-Control: no-store\r\n\
+         Connection: close\r\n\r\n{body}",
+        body.len()
+    )
+}
+
 pub fn phone_portal_html(auth_url: &str) -> String {
-    let auth_url_escaped = auth_url.replace('&', "&amp;").replace('"', "&quot;");
+    let auth_url_escaped = escape_html(auth_url);
     format!(
         r#"<!DOCTYPE html>
 <html>
@@ -1453,6 +1507,7 @@ fn phone_success_html() -> &'static str {
 }
 
 fn phone_error_html(reason: &str) -> String {
+    let reason_escaped = escape_html(reason);
     format!(
         r#"<!DOCTYPE html>
 <html>
@@ -1469,7 +1524,7 @@ fn phone_error_html(reason: &str) -> String {
 </head>
 <body>
   <h2>Verification Failed</h2>
-  <p>{reason}</p>
+  <p>{reason_escaped}</p>
   <a href="/" class="btn">Try Again</a>
 </body>
 </html>"#
@@ -1565,20 +1620,33 @@ pub fn email_from_jwt(jwt: &str) -> Option<String> {
 /// Open a URL in the user's browser. The URL is passed as a single argument
 /// and never contains secrets (only client_id, state and PKCE challenge).
 pub fn open_browser(url: &str) -> bool {
-    let candidates: &[&str] = if cfg!(target_os = "macos") {
-        &["open"]
-    } else {
-        &["xdg-open"]
-    };
-    candidates.iter().any(|cmd| {
-        std::process::Command::new(cmd)
-            .arg(url)
+    #[cfg(target_os = "windows")]
+    {
+        return std::process::Command::new("cmd")
+            .args(["/C", "start", "", url])
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null())
             .spawn()
-            .is_ok()
-    })
+            .is_ok();
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let candidates: &[&str] = if cfg!(target_os = "macos") {
+            &["open"]
+        } else {
+            &["xdg-open"]
+        };
+        candidates.iter().any(|cmd| {
+            std::process::Command::new(cmd)
+                .arg(url)
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .spawn()
+                .is_ok()
+        })
+    }
 }
 
 #[cfg(test)]
@@ -1669,7 +1737,11 @@ mod tests {
         let src = tempfile::tempdir().unwrap();
         let dst = tempfile::tempdir().unwrap();
         fs::create_dir_all(src.path().join("config/plugins")).unwrap();
-        fs::write(src.path().join("config/mcp_config.json"), "{\"mcpServers\":{}}").unwrap();
+        fs::write(
+            src.path().join("config/mcp_config.json"),
+            "{\"mcpServers\":{}}",
+        )
+        .unwrap();
         fs::write(src.path().join("config/config.json"), "{}").unwrap();
         fs::write(src.path().join("plain.txt"), "shared").unwrap();
 
@@ -1692,7 +1764,10 @@ mod tests {
             fs::read_to_string(local_config.join("local_only.json")).unwrap(),
             "mine"
         );
-        assert_eq!(fs::read_to_string(dst.path().join("plain.txt")).unwrap(), "different");
+        assert_eq!(
+            fs::read_to_string(dst.path().join("plain.txt")).unwrap(),
+            "different"
+        );
         // Local state inside a merged dir is preserved, not shadowed.
         assert!(local_config.join("projects").is_dir());
         assert!(!local_config.join("projects").is_symlink());
@@ -1805,5 +1880,172 @@ mod tests {
             assert!(url.starts_with("http://"));
             assert!(url.ends_with(&format!(":{}/", login.port())));
         }
+    }
+
+    #[tokio::test]
+    async fn wait_for_callback_rejects_huge_content_length_without_oom() {
+        let login =
+            BrowserLogin::start_with(OAuthClient::new("c", "s"), "127.0.0.1:0", GOOGLE_TOKEN_URL)
+                .await
+                .unwrap();
+        let addr = format!("127.0.0.1:{}", login.port());
+        let expected_state = login.state.clone();
+
+        let client_task = tokio::spawn(async move {
+            let mut sock = tokio::net::TcpStream::connect(&addr).await.unwrap();
+            sock.write_all(
+                b"POST /submit HTTP/1.1\r\nHost: localhost\r\nContent-Length: 999999999999999\r\n\r\n",
+            )
+            .await
+            .unwrap();
+            let mut buf = Vec::new();
+            sock.read_to_end(&mut buf).await.unwrap();
+            let resp = String::from_utf8_lossy(&buf).to_string();
+            assert!(resp.starts_with("HTTP/1.1 413 Payload Too Large"), "{resp}");
+
+            // Listener remains healthy and accepts a valid callback afterward
+            let mut sock2 = tokio::net::TcpStream::connect(&addr).await.unwrap();
+            let req = format!(
+                "GET /oauth2callback?code=ok-code&state={expected_state} HTTP/1.1\r\nHost: localhost\r\n\r\n"
+            );
+            sock2.write_all(req.as_bytes()).await.unwrap();
+        });
+
+        let code = login
+            .wait_for_callback(Duration::from_secs(5))
+            .await
+            .unwrap();
+        assert_eq!(code, "ok-code");
+        client_task.await.unwrap();
+    }
+
+    #[test]
+    fn from_google_response_rejects_overflow_expires_in_without_panicking() {
+        let now = Utc::now();
+        for bad_expires_in in [i64::MAX, i64::MIN, 1_000_000_000_000_000_i64] {
+            let v = serde_json::json!({
+                "access_token": "ya29.access",
+                "refresh_token": "1//refresh",
+                "expires_in": bad_expires_in,
+            });
+            assert!(
+                AgyToken::from_google_response(&v, now).is_err(),
+                "expected Err for expires_in={bad_expires_in}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn submit_escapes_xss_payload_and_rejects_get_requests() {
+        let html = phone_error_html(r#"bad <script>alert("xss")</script> & 'err'"#);
+        assert!(!html.contains("<script>"));
+        assert!(html
+            .contains("&lt;script&gt;alert(&quot;xss&quot;)&lt;/script&gt; &amp; &#x27;err&#x27;"));
+
+        let login =
+            BrowserLogin::start_with(OAuthClient::new("c", "s"), "127.0.0.1:0", GOOGLE_TOKEN_URL)
+                .await
+                .unwrap();
+        let addr = format!("127.0.0.1:{}", login.port());
+        let expected_state = login.state.clone();
+
+        let client_task = tokio::spawn(async move {
+            // 1. GET /submit must be rejected with 405 Method Not Allowed
+            let mut sock1 = tokio::net::TcpStream::connect(&addr).await.unwrap();
+            sock1
+                .write_all(b"GET /submit?url=http%3A%2F%2F127.0.0.1%3A1%2Foauth2callback HTTP/1.1\r\nHost: localhost\r\n\r\n")
+                .await
+                .unwrap();
+            let mut buf1 = Vec::new();
+            sock1.read_to_end(&mut buf1).await.unwrap();
+            let resp1 = String::from_utf8_lossy(&buf1);
+            assert!(
+                resp1.starts_with("HTTP/1.1 405 Method Not Allowed"),
+                "{resp1}"
+            );
+            assert!(resp1.contains("X-Content-Type-Options: nosniff"));
+
+            // 2. POST /submit with XSS payload in invalid url escapes HTML and includes CSP + nosniff
+            let mut sock2 = tokio::net::TcpStream::connect(&addr).await.unwrap();
+            let body = "url=http%3A%2F%2F127.0.0.1%3A1%2Foauth2callback%3Ferror%3D%3Cscript%3Ealert(1)%3C%2Fscript%3E%26state%3Dwrong";
+            let post_req = format!(
+                "POST /submit HTTP/1.1\r\nHost: localhost\r\nContent-Length: {}\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            sock2.write_all(post_req.as_bytes()).await.unwrap();
+            let mut buf2 = Vec::new();
+            sock2.read_to_end(&mut buf2).await.unwrap();
+            let resp2 = String::from_utf8_lossy(&buf2);
+            assert!(resp2.contains("X-Content-Type-Options: nosniff"));
+            assert!(resp2.contains("Content-Security-Policy: default-src 'none'"));
+            assert!(!resp2.contains("<script>alert(1)</script>"));
+            assert!(resp2.contains("&lt;script&gt;alert(1)&lt;/script&gt;"));
+
+            // 3. Valid callback completes login
+            let mut sock3 = tokio::net::TcpStream::connect(&addr).await.unwrap();
+            let ok_req = format!(
+                "GET /oauth2callback?code=ok-xss-test&state={expected_state} HTTP/1.1\r\nHost: localhost\r\n\r\n"
+            );
+            sock3.write_all(ok_req.as_bytes()).await.unwrap();
+        });
+
+        let code = login
+            .wait_for_callback(Duration::from_secs(5))
+            .await
+            .unwrap();
+        assert_eq!(code, "ok-xss-test");
+        client_task.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn stray_non_get_or_empty_oauth_callback_does_not_abort_login() {
+        let login =
+            BrowserLogin::start_with(OAuthClient::new("c", "s"), "127.0.0.1:0", GOOGLE_TOKEN_URL)
+                .await
+                .unwrap();
+        let addr = format!("127.0.0.1:{}", login.port());
+        let expected_state = login.state.clone();
+
+        let client_task = tokio::spawn(async move {
+            // 1. Non-GET to /oauth2callback gets 405 and listener stays alive
+            let mut sock1 = tokio::net::TcpStream::connect(&addr).await.unwrap();
+            sock1
+                .write_all(b"POST /oauth2callback HTTP/1.1\r\nHost: localhost\r\nContent-Length: 0\r\n\r\n")
+                .await
+                .unwrap();
+            let mut buf1 = Vec::new();
+            sock1.read_to_end(&mut buf1).await.unwrap();
+            let resp1 = String::from_utf8_lossy(&buf1);
+            assert!(
+                resp1.starts_with("HTTP/1.1 405 Method Not Allowed"),
+                "{resp1}"
+            );
+
+            // 2. Stray GET /oauth2callback without code/error gets 400 and listener stays alive
+            let mut sock2 = tokio::net::TcpStream::connect(&addr).await.unwrap();
+            sock2
+                .write_all(b"GET /oauth2callback?probe=1 HTTP/1.1\r\nHost: localhost\r\n\r\n")
+                .await
+                .unwrap();
+            let mut buf2 = Vec::new();
+            sock2.read_to_end(&mut buf2).await.unwrap();
+            let resp2 = String::from_utf8_lossy(&buf2);
+            assert!(resp2.starts_with("HTTP/1.1 400 Bad Request"), "{resp2}");
+
+            // 3. Real callback succeeds
+            let mut sock3 = tokio::net::TcpStream::connect(&addr).await.unwrap();
+            let ok_req = format!(
+                "GET /oauth2callback?code=real-code&state={expected_state} HTTP/1.1\r\nHost: localhost\r\n\r\n"
+            );
+            sock3.write_all(ok_req.as_bytes()).await.unwrap();
+        });
+
+        let code = login
+            .wait_for_callback(Duration::from_secs(5))
+            .await
+            .unwrap();
+        assert_eq!(code, "real-code");
+        client_task.await.unwrap();
     }
 }

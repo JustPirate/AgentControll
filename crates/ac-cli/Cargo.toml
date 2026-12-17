@@ -44,4 +44,5 @@ ac-tui = { path = "../ac-tui" }
 
 [dev-dependencies]
 base64 = "0.22.1"
+rusqlite = { workspace = true }
 tempfile = { workspace = true }

@@ -59,4 +59,39 @@ pub fn check_environment(_doctor: &Doctor, checks: &mut Vec<CheckResult>) {
             .with_details(details),
         );
     }
+
+    // Check kernel sandboxing capabilities (Landlock / bwrap)
+    let caps = crate::sandbox::SandboxCapabilities::detect();
+    let landlock_desc = caps
+        .landlock_abi
+        .map(|v| format!("Landlock ABI v{v}"))
+        .unwrap_or_else(|| "Landlock unavailable".to_string());
+    let bwrap_desc = match (&caps.bwrap_path, caps.bwrap_works) {
+        (Some(p), true) => format!("bubblewrap OK ({})", p.display()),
+        (Some(p), false) => format!("bubblewrap non-functional ({})", p.display()),
+        (None, _) => "bubblewrap unavailable".to_string(),
+    };
+    let details = format!("Platform: {}\n{landlock_desc}\n{bwrap_desc}", caps.platform);
+    if caps.any_available() {
+        checks.push(
+            CheckResult::pass(
+                "sandbox.capabilities",
+                "Kernel sandboxing capabilities",
+                format!("{landlock_desc}; {bwrap_desc}"),
+            )
+            .with_details(details),
+        );
+    } else {
+        checks.push(
+            CheckResult::info(
+                "sandbox.capabilities",
+                "Kernel sandboxing capabilities",
+                format!(
+                    "No kernel sandbox backend active on {} ({landlock_desc}; {bwrap_desc})",
+                    caps.platform
+                ),
+            )
+            .with_details(details),
+        );
+    }
 }

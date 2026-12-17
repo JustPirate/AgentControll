@@ -18,7 +18,6 @@ use std::time::Duration;
 use anyhow::{bail, Context, Result};
 use serde_json::json;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-use tokio::process::Command;
 use tokio::sync::mpsc;
 
 use crate::adapter::pty::{GenericPtyAdapter, PtyConfig, PtyPatternKind};
@@ -48,6 +47,8 @@ pub struct ClaudeConfig {
     pub envs: HashMap<String, String>,
     /// Operating mode.
     pub mode: ClaudeMode,
+    /// Optional fallback host sandbox policy (overridden by `launch.sandbox_policy`).
+    pub sandbox_policy: Option<crate::sandbox::SandboxPolicy>,
 }
 
 impl Default for ClaudeConfig {
@@ -63,6 +64,7 @@ impl Default for ClaudeConfig {
             ],
             envs: HashMap::new(),
             mode: ClaudeMode::Structured,
+            sandbox_policy: None,
         }
     }
 }
@@ -79,6 +81,7 @@ impl ClaudeConfig {
             ],
             envs: HashMap::new(),
             mode: ClaudeMode::Structured,
+            sandbox_policy: None,
         }
     }
 
@@ -89,7 +92,13 @@ impl ClaudeConfig {
             args,
             envs: HashMap::new(),
             mode: ClaudeMode::Structured,
+            sandbox_policy: None,
         }
+    }
+
+    pub fn with_sandbox_policy(mut self, policy: crate::sandbox::SandboxPolicy) -> Self {
+        self.sandbox_policy = Some(policy);
+        self
     }
 
     pub fn with_mode(mut self, mode: ClaudeMode) -> Self {
@@ -252,8 +261,16 @@ pub fn parse_claude_event(line: &str) -> Option<AdapterEvent> {
                 let back_off_secs = val.get("back_off_secs").and_then(|v| v.as_u64());
                 Some(AdapterEvent::RateLimitSignal { back_off_secs })
             }
+            "quota_exhausted" => {
+                let reason = val
+                    .get("reason")
+                    .or_else(|| val.get("message"))
+                    .and_then(|v| v.as_str())
+                    .map(|s| s.to_string());
+                Some(AdapterEvent::QuotaExhausted { reason })
+            }
             "error" => {
-                // Check if this error represents rate-limiting
+                // Check if this error represents quota exhaustion or rate-limiting
                 let err_type = val
                     .get("error")
                     .and_then(|e| e.get("type"))
@@ -264,10 +281,21 @@ pub fn parse_claude_event(line: &str) -> Option<AdapterEvent> {
                     .or_else(|| val.get("error").and_then(|e| e.get("message")))
                     .and_then(|m| m.as_str())
                     .unwrap_or(trimmed);
+                let msg_lower = msg.to_ascii_lowercase();
 
-                if err_type == "rate_limit_error"
-                    || msg.contains("429")
-                    || msg.contains("rate limit")
+                if err_type == "insufficient_quota"
+                    || err_type == "quota_exhausted"
+                    || msg_lower.contains("quota exhausted")
+                    || msg_lower.contains("insufficient_quota")
+                    || msg_lower.contains("credit balance is too low")
+                    || msg_lower.contains("billing hard limit")
+                {
+                    Some(AdapterEvent::QuotaExhausted {
+                        reason: Some(msg.to_string()),
+                    })
+                } else if err_type == "rate_limit_error"
+                    || msg_lower.contains("429")
+                    || msg_lower.contains("rate limit")
                 {
                     let back_off_secs = val
                         .get("back_off_secs")
@@ -393,37 +421,56 @@ impl ClaudeAdapter {
         config: ClaudeConfig,
         event_tx: mpsc::Sender<AdapterEvent>,
     ) -> Result<AdapterHandle> {
-        let mut cmd = Command::new(&config.executable);
-        cmd.args(&config.args);
+        let launch_opts =
+            crate::agy_launch::AgyLaunchOptions::from_agent_config(ctx.agent_config.as_ref());
+        let effective_policy = launch_opts
+            .sandbox_policy
+            .or_else(|| config.sandbox_policy.clone())
+            .unwrap_or_default();
 
-        // Workspace directory pinning
-        if let Some(ref ws) = ctx.workspace_path {
-            cmd.current_dir(ws);
+        // Prepare isolated per-account Claude profile BEFORE sandbox path resolution
+        // so the profile directory and allowlisted shared links already exist.
+        let mut profile_envs: HashMap<String, String> = HashMap::new();
+        let mut env_remove: Vec<String> = Vec::new();
+        if let Some(ref aid) = ctx.account_id {
+            let prepared_profile =
+                crate::claude_auth::prepare_claude_profile(aid, ctx.credential_ref.as_deref())?;
+            profile_envs = prepared_profile.envs;
+            env_remove = prepared_profile.env_remove;
+        } else if let Some(ref cred_ref) = ctx.credential_ref {
+            if let crate::claude_auth::ResolvedClaudeCredential::ApiKey(key) =
+                crate::claude_auth::resolve_credential(Some(cred_ref), "claude")?
+            {
+                profile_envs.insert("ANTHROPIC_API_KEY".into(), key);
+            }
         }
 
-        // Environment variables
+        let prepared_cmd = crate::sandbox::prepare_tokio_command(
+            &effective_policy,
+            ctx,
+            &config.executable,
+            &config.args,
+        )?;
+        let mut cmd = prepared_cmd.command;
+
+        // Environment variables: base config -> strip ambient auth -> isolated profile -> sandbox overrides
         for (k, v) in &config.envs {
             cmd.env(k, v);
         }
-
-        // Resolve credential ref if available into child environment without leaking
-        if let Some(ref cred_ref) = ctx.credential_ref {
-            // E.g. "env:ANTHROPIC_API_KEY", direct env var name, or key alias
-            let key = if let Some(stripped) = cred_ref.strip_prefix("env:") {
-                std::env::var(stripped).unwrap_or_else(|_| cred_ref.clone())
-            } else if let Ok(val) = std::env::var(cred_ref) {
-                val
-            } else if let Ok(val) = std::env::var("ANTHROPIC_API_KEY") {
-                val
-            } else {
-                cred_ref.clone()
-            };
-            cmd.env("ANTHROPIC_API_KEY", key);
+        for k in &env_remove {
+            cmd.env_remove(k);
+        }
+        for (k, v) in &profile_envs {
+            cmd.env(k, v);
+        }
+        for (k, v) in &prepared_cmd.env_overrides {
+            cmd.env(k, v);
         }
 
         cmd.stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
+            .stderr(Stdio::piped())
+            .kill_on_drop(true);
 
         let mut child = cmd.spawn().with_context(|| {
             format!("failed to spawn Claude executable '{}'", config.executable)
@@ -447,6 +494,8 @@ impl ClaudeAdapter {
         let stdin = std::sync::Arc::new(stdin);
 
         let (cmd_tx, mut cmd_rx) = mpsc::channel::<AgentCommand>(64);
+        let (kill_tx, mut kill_rx) = tokio::sync::watch::channel(false);
+        let kill_tx_cmd = kill_tx.clone();
         let event_tx_cmd = event_tx.clone();
         let stdin_cmd = stdin.clone();
 
@@ -455,44 +504,68 @@ impl ClaudeAdapter {
             while let Some(command) = cmd_rx.recv().await {
                 match &command {
                     AgentCommand::Pause => {
-                        #[cfg(unix)]
                         if let Some(pid) = child_pid {
-                            unsafe {
-                                libc::kill(pid as i32, libc::SIGSTOP);
+                            match crate::platform::process::pause_process(pid) {
+                                Ok(crate::platform::process::ProcessSignalOutcome::Applied) => {
+                                    let _ = event_tx_cmd.send(AdapterEvent::Paused).await;
+                                }
+                                Ok(
+                                    crate::platform::process::ProcessSignalOutcome::Unsupported(
+                                        msg,
+                                    ),
+                                ) => {
+                                    tracing::warn!("Claude pause (pid={pid}): {msg}");
+                                }
+                                Ok(crate::platform::process::ProcessSignalOutcome::NotFound) => {
+                                    tracing::warn!("Claude pause skipped: process {pid} exited");
+                                }
+                                Err(e) => tracing::warn!("Claude pause (pid={pid}) failed: {e}"),
                             }
+                        } else {
+                            tracing::warn!("Claude pause skipped: child pid unavailable");
                         }
-                        let _ = event_tx_cmd.send(AdapterEvent::Paused).await;
                     }
                     AgentCommand::Resume => {
-                        #[cfg(unix)]
                         if let Some(pid) = child_pid {
-                            unsafe {
-                                libc::kill(pid as i32, libc::SIGCONT);
+                            match crate::platform::process::resume_process(pid) {
+                                Ok(crate::platform::process::ProcessSignalOutcome::Applied) => {
+                                    let _ = event_tx_cmd.send(AdapterEvent::Resumed).await;
+                                }
+                                Ok(
+                                    crate::platform::process::ProcessSignalOutcome::Unsupported(
+                                        msg,
+                                    ),
+                                ) => {
+                                    tracing::warn!("Claude resume (pid={pid}): {msg}");
+                                }
+                                Ok(crate::platform::process::ProcessSignalOutcome::NotFound) => {
+                                    tracing::warn!("Claude resume skipped: process {pid} exited");
+                                }
+                                Err(e) => tracing::warn!("Claude resume (pid={pid}) failed: {e}"),
                             }
+                        } else {
+                            tracing::warn!("Claude resume skipped: child pid unavailable");
                         }
-                        let _ = event_tx_cmd.send(AdapterEvent::Resumed).await;
                     }
-                    AgentCommand::Stop { .. } => {
+                    AgentCommand::Stop { reason } => {
+                        if let Some(ref r) = reason {
+                            tracing::debug!("Claude adapter stopping: {r}");
+                        }
                         // Write stop command to stdin first
                         if let Some(line) = format_claude_command(&command) {
                             let mut lock = stdin_cmd.lock().await;
                             let _ = lock.write_all(line.as_bytes()).await;
                             let _ = lock.flush().await;
                         }
-                        // Send SIGTERM
-                        #[cfg(unix)]
                         if let Some(pid) = child_pid {
-                            unsafe {
-                                libc::kill(pid as i32, libc::SIGTERM);
-                            }
+                            let _ = crate::platform::process::terminate_process(pid);
                         }
-                        tokio::time::sleep(Duration::from_millis(300)).await;
-                        #[cfg(unix)]
-                        if let Some(pid) = child_pid {
-                            unsafe {
-                                libc::kill(pid as i32, libc::SIGKILL);
-                            }
-                        }
+                        let kill_tx_bg = kill_tx_cmd.clone();
+                        tokio::spawn(async move {
+                            tokio::time::sleep(Duration::from_millis(300)).await;
+                            let _ = kill_tx_bg.send(true);
+                        });
+                        break;
                     }
                     other => {
                         if let Some(line) = format_claude_command(other) {
@@ -541,7 +614,13 @@ impl ClaudeAdapter {
         // ── Child process monitor task ────────────────────────────────────────
         let event_tx_wait = event_tx;
         let monitor_task = tokio::spawn(async move {
-            let status = child.wait().await;
+            let status = tokio::select! {
+                res = child.wait() => res,
+                _ = kill_rx.changed() => {
+                    let _ = child.start_kill();
+                    child.wait().await
+                }
+            };
             match status {
                 Ok(s) if s.success() => {
                     let _ = event_tx_wait
@@ -572,7 +651,7 @@ impl ClaudeAdapter {
 
         // Drop guard
         let drop_guard = Box::new(ClaudeDropGuard {
-            child_pid,
+            kill_tx,
             cmd_task: cmd_task.abort_handle(),
             stdout_task: stdout_task.abort_handle(),
             stderr_task: stderr_task.abort_handle(),
@@ -598,7 +677,11 @@ impl ClaudeAdapter {
             )?
             .with_pattern(r"(?i)(Claude asks:|\?\s*$)", PtyPatternKind::QuestionRaised)?
             .with_pattern(
-                r"(?i)(rate limit exceeded|429 too many requests|quota exhausted)",
+                r"(?i)(quota exhausted|insufficient_quota|credit balance is too low|billing hard limit)",
+                PtyPatternKind::QuotaExhausted { reason: None },
+            )?
+            .with_pattern(
+                r"(?i)(rate limit exceeded|429 too many requests)",
                 PtyPatternKind::RateLimitSignal {
                     back_off_secs: Some(30),
                 },
@@ -613,13 +696,38 @@ impl ClaudeAdapter {
         for (k, v) in config.envs {
             pty_config = pty_config.with_env(k, v);
         }
+        if let Some(policy) = config.sandbox_policy {
+            pty_config = pty_config.with_sandbox_policy(policy);
+        }
+        if let Some(ref aid) = ctx.account_id {
+            let prepared_profile =
+                crate::claude_auth::prepare_claude_profile(aid, ctx.credential_ref.as_deref())?;
+            apply_profile_to_pty_config(&mut pty_config, prepared_profile);
+        } else if let Some(ref cred_ref) = ctx.credential_ref {
+            if let crate::claude_auth::ResolvedClaudeCredential::ApiKey(key) =
+                crate::claude_auth::resolve_credential(Some(cred_ref), "claude")?
+            {
+                pty_config.envs.insert("ANTHROPIC_API_KEY".into(), key);
+            }
+        }
 
         GenericPtyAdapter::spawn(ctx, pty_config, event_tx)
     }
 }
 
+fn apply_profile_to_pty_config(
+    pty_config: &mut PtyConfig,
+    prepared_profile: crate::claude_auth::PreparedClaudeProfile,
+) {
+    for k in &prepared_profile.env_remove {
+        pty_config.envs.remove(k);
+    }
+    pty_config.env_remove.extend(prepared_profile.env_remove);
+    pty_config.envs.extend(prepared_profile.envs);
+}
+
 struct ClaudeDropGuard {
-    child_pid: Option<u32>,
+    kill_tx: tokio::sync::watch::Sender<bool>,
     cmd_task: tokio::task::AbortHandle,
     stdout_task: tokio::task::AbortHandle,
     stderr_task: tokio::task::AbortHandle,
@@ -631,17 +739,13 @@ impl Drop for ClaudeDropGuard {
         self.cmd_task.abort();
         self.stdout_task.abort();
         self.stderr_task.abort();
+        let _ = self.kill_tx.send(true);
         self.monitor_task.abort();
-        #[cfg(unix)]
-        if let Some(pid) = self.child_pid {
-            unsafe {
-                libc::kill(pid as i32, libc::SIGKILL);
-            }
-        }
     }
 }
 
 /// Factory for creating Claude Code adapters.
+#[derive(Default)]
 pub struct ClaudeAdapterFactory {
     config: ClaudeConfig,
 }
@@ -649,14 +753,6 @@ pub struct ClaudeAdapterFactory {
 impl ClaudeAdapterFactory {
     pub fn new(config: ClaudeConfig) -> Self {
         Self { config }
-    }
-}
-
-impl Default for ClaudeAdapterFactory {
-    fn default() -> Self {
-        Self {
-            config: ClaudeConfig::default(),
-        }
     }
 }
 
@@ -920,6 +1016,44 @@ printf '{"type": "completed", "summary": "Finished task"}\n'
         assert!(
             pwd_output.contains(temp_dir.path().file_name().unwrap().to_str().unwrap()),
             "Claude must execute inside workspace directory"
+        );
+    }
+
+    #[test]
+    fn pty_profile_strips_ambient_keys_from_config_envs() {
+        let mut pty_config = PtyConfig::new("claude")
+            .with_env("ANTHROPIC_API_KEY", "sk-config-bleed")
+            .with_env("ANTHROPIC_AUTH_TOKEN", "auth-bleed")
+            .with_env("CLAUDE_CODE_OAUTH_TOKEN", "oauth-bleed")
+            .with_env("CLAUDE_CONFIG_DIR", "/tmp/host-claude")
+            .with_env("CUSTOM_SAFE_VAR", "keep-me");
+
+        let mut profile_envs = HashMap::new();
+        profile_envs.insert("HOME".into(), "/tmp/prof".into());
+        profile_envs.insert("CLAUDE_CONFIG_DIR".into(), "/tmp/prof/.claude".into());
+
+        let prepared = crate::claude_auth::PreparedClaudeProfile {
+            profile_dir: PathBuf::from("/tmp/prof"),
+            claude_config_dir: PathBuf::from("/tmp/prof/.claude"),
+            envs: profile_envs,
+            env_remove: crate::claude_auth::AMBIENT_AUTH_ENV
+                .iter()
+                .map(|s| (*s).to_string())
+                .collect(),
+        };
+
+        apply_profile_to_pty_config(&mut pty_config, prepared);
+
+        assert!(!pty_config.envs.contains_key("ANTHROPIC_API_KEY"));
+        assert!(!pty_config.envs.contains_key("ANTHROPIC_AUTH_TOKEN"));
+        assert!(!pty_config.envs.contains_key("CLAUDE_CODE_OAUTH_TOKEN"));
+        assert_eq!(
+            pty_config.envs.get("CLAUDE_CONFIG_DIR").map(String::as_str),
+            Some("/tmp/prof/.claude")
+        );
+        assert_eq!(
+            pty_config.envs.get("CUSTOM_SAFE_VAR").map(String::as_str),
+            Some("keep-me")
         );
     }
 }

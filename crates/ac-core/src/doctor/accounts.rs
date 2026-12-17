@@ -123,13 +123,19 @@ pub fn check_accounts_and_profiles(doctor: &Doctor, checks: &mut Vec<CheckResult
 
     let mut profile_paths_by_account = HashMap::new();
     let mut agy_accounts_count = 0;
+    let mut claude_accounts_count = 0;
 
     for a in &accounts {
-        // Only inspect agy accounts for agy profiles
-        if a.provider != "agy" && a.provider != "antigravity" {
+        let is_agy = matches!(a.provider.as_str(), "agy" | "antigravity");
+        let is_claude = crate::claude_auth::is_claude_provider(&a.provider);
+        if !is_agy && !is_claude {
             continue;
         }
-        agy_accounts_count += 1;
+        if is_agy {
+            agy_accounts_count += 1;
+        } else {
+            claude_accounts_count += 1;
+        }
 
         // Check account state
         let clean_state = a.state.trim().trim_matches('"');
@@ -145,11 +151,16 @@ pub fn check_accounts_and_profiles(doctor: &Doctor, checks: &mut Vec<CheckResult
         let profile_dir = profiles_base.join(&a.id);
         profile_paths_by_account.insert(a.id.clone(), profile_dir.clone());
 
-        // Check profile directory
-        check_profile_for_account(a, &profile_dir, checks);
+        if is_agy {
+            // Check profile directory
+            check_profile_for_account(a, &profile_dir, checks);
 
-        // Check credential file
-        check_credential_for_account(a, &creds_base, checks);
+            // Check credential file
+            check_credential_for_account(a, &creds_base, checks);
+        } else {
+            check_claude_profile_for_account(a, &profile_dir, checks);
+            check_claude_credential_for_account(a, &creds_base, checks);
+        }
     }
 
     // 4. Account Isolation check (Group 11)
@@ -165,7 +176,9 @@ pub fn check_accounts_and_profiles(doctor: &Doctor, checks: &mut Vec<CheckResult
         }
     }
 
-    if agy_accounts_count > 1 {
+    let isolated_accounts_count = agy_accounts_count + claude_accounts_count;
+
+    if isolated_accounts_count > 1 {
         if !shared_profiles.is_empty() {
             checks.push(
                 CheckResult::fail(
@@ -181,15 +194,15 @@ pub fn check_accounts_and_profiles(doctor: &Doctor, checks: &mut Vec<CheckResult
                 "accounts.isolation",
                 "Account profile isolation",
                 format!(
-                    "All {agy_accounts_count} Antigravity accounts have distinct isolated profiles"
+                    "All {isolated_accounts_count} isolated accounts ({agy_accounts_count} Antigravity, {claude_accounts_count} Claude) have distinct profiles"
                 ),
             ));
         }
-    } else if agy_accounts_count == 1 {
+    } else if isolated_accounts_count == 1 {
         checks.push(CheckResult::pass(
             "accounts.isolation",
             "Account profile isolation",
-            "1 Antigravity account configured with dedicated profile",
+            "1 isolated account configured with dedicated profile",
         ));
     }
 
@@ -390,7 +403,7 @@ fn check_credential_for_account(
     let id_key = format!("credential.{}", a.id);
     let title = format!("Credential for account \"{}\"", a.label);
 
-    let cred_path = if let Some(stripped) = a.credential_ref.strip_prefix("ref:") {
+    let cred_path = if let Some(stripped) = a.credential_ref.trim().strip_prefix("ref:") {
         let (prefix, id) = match stripped.split_once(':') {
             Some(pair) => pair,
             None => {
@@ -403,6 +416,21 @@ fn check_credential_for_account(
                 return;
             }
         };
+        if !matches!(prefix, "agy" | "antigravity")
+            || id.is_empty()
+            || !id.chars().all(|c| c.is_ascii_alphanumeric())
+        {
+            checks.push(CheckResult::fail(
+                id_key,
+                title,
+                format!(
+                    "Malformed or unsupported Antigravity credential reference '{}'",
+                    a.credential_ref
+                ),
+                "Remove and re-add this account to generate a canonical ref:agy:<id> credential.",
+            ));
+            return;
+        }
         creds_base.join(format!("{prefix}_{id}.json"))
     } else {
         checks.push(CheckResult::fail(
@@ -444,18 +472,115 @@ fn check_credential_for_account(
         }
     }
 
-    // Verify non-secret metadata
+    // Verify v2 schema / credential_data.token without exposing any secrets
     match std::fs::read_to_string(&cred_path) {
         Ok(c) => match serde_json::from_str::<Value>(&c) {
             Ok(v) => {
                 let ver = v.get("version").and_then(Value::as_u64).unwrap_or(0);
                 let email = v.get("email").and_then(Value::as_str);
-                let summary = if let Some(em) = email {
-                    format!("Valid v{ver} credential for {em}")
+                if ver == u64::from(crate::agy_auth::CREDENTIAL_VERSION) {
+                    if let Some(ct) = v.get("credential_type").and_then(Value::as_str) {
+                        if ct != "antigravity_oauth" {
+                            checks.push(CheckResult::fail(
+                                id_key,
+                                title,
+                                format!(
+                                    "Unexpected v{ver} credential_type '{ct}' in {}",
+                                    cred_path.display()
+                                ),
+                                "Re-authenticate this account.",
+                            ));
+                            return;
+                        }
+                    }
+                    let Some(cred_data) = v.get("credential_data").cloned() else {
+                        checks.push(CheckResult::fail(
+                            id_key,
+                            title,
+                            format!(
+                                "Credential file {} (v{ver}) is missing credential_data",
+                                cred_path.display()
+                            ),
+                            "Re-authenticate this account.",
+                        ));
+                        return;
+                    };
+                    match crate::agy_auth::AgyToken::from_native(cred_data) {
+                        Ok(tok) => {
+                            let expired_no_refresh =
+                                tok.expiry().is_some_and(|exp| exp <= chrono::Utc::now())
+                                    && !tok.has_refresh_token();
+                            if expired_no_refresh {
+                                checks.push(CheckResult::warn(
+                                    id_key,
+                                    title,
+                                    format!(
+                                        "v{ver} credential at {} is expired and has no refresh token",
+                                        cred_path.display()
+                                    ),
+                                    "Re-authenticate this account to obtain a refresh token.",
+                                ));
+                            } else {
+                                let summary = if let Some(em) = email {
+                                    format!("Valid v{ver} credential for {em}")
+                                } else {
+                                    format!("Valid v{ver} credential")
+                                };
+                                checks.push(CheckResult::pass(id_key, title, summary));
+                            }
+                        }
+                        Err(reason) => {
+                            checks.push(CheckResult::fail(
+                                id_key,
+                                title,
+                                format!(
+                                    "Invalid v{ver} credential in {} ({reason})",
+                                    cred_path.display()
+                                ),
+                                "Remove and re-add this account in AgentControll.",
+                            ));
+                        }
+                    }
                 } else {
-                    format!("Valid v{ver} credential")
-                };
-                checks.push(CheckResult::pass(id_key, title, summary));
+                    let raw_tok = v.get("token").and_then(Value::as_str).unwrap_or("");
+                    match crate::agy_auth::classify_material(raw_tok, chrono::Utc::now()) {
+                        crate::agy_auth::TokenMaterial::Usable(_) => {
+                            checks.push(CheckResult::warn(
+                                id_key,
+                                title,
+                                format!(
+                                    "Legacy v{ver} credential at {} has not been migrated to v{}",
+                                    cred_path.display(),
+                                    crate::agy_auth::CREDENTIAL_VERSION
+                                ),
+                                "Start a session or re-authenticate this account to migrate it to v2.",
+                            ));
+                        }
+                        crate::agy_auth::TokenMaterial::AuthorizationCode => {
+                            checks.push(CheckResult::fail(
+                                id_key,
+                                title,
+                                format!(
+                                    "Legacy v{ver} credential at {} contains only an incomplete login code",
+                                    cred_path.display()
+                                ),
+                                "Remove and re-add this account in AgentControll.",
+                            ));
+                        }
+                        crate::agy_auth::TokenMaterial::Empty
+                        | crate::agy_auth::TokenMaterial::Invalid(_) => {
+                            checks.push(CheckResult::fail(
+                                id_key,
+                                title,
+                                format!(
+                                    "Unsupported or broken legacy v{ver} credential at {}",
+                                    cred_path.display()
+                                ),
+                                "Remove and re-add this account in AgentControll.",
+                            ));
+                        }
+                    }
+                }
             }
             Err(_) => {
                 checks.push(CheckResult::fail(
@@ -474,6 +599,249 @@ fn check_credential_for_account(
                 "Verify file read permissions.",
             ));
         }
+    }
+}
+
+fn check_claude_profile_for_account(
+    a: &AccountRecord,
+    profile_dir: &Path,
+    checks: &mut Vec<CheckResult>,
+) {
+    let id_key = format!("profile.{}", a.id);
+    let title = format!("Claude profile for account \"{}\"", a.label);
+
+    if !profile_dir.exists() {
+        checks.push(CheckResult::fail(
+            id_key,
+            title,
+            format!("Profile directory {} does not exist", profile_dir.display()),
+            "Launch a Claude session with this account or re-add it via `ac login --provider claude` to initialize its isolated profile.",
+        ));
+        return;
+    }
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if let Ok(meta) = profile_dir.metadata() {
+            let mode = meta.permissions().mode() & 0o777;
+            if mode & 0o077 != 0 {
+                checks.push(CheckResult::warn(
+                    format!("{id_key}.perm"),
+                    format!("Profile permissions for \"{}\"", a.label),
+                    format!(
+                        "Profile directory permissions are 0{:o} (recommended: 0700)",
+                        mode
+                    ),
+                    format!(
+                        "Run `chmod 0700 {}` to restrict access.",
+                        profile_dir.display()
+                    ),
+                ));
+            }
+        }
+    }
+
+    let claude_dir = profile_dir.join(".claude");
+    match std::fs::symlink_metadata(&claude_dir) {
+        Ok(meta) if meta.file_type().is_symlink() => {
+            checks.push(CheckResult::fail(
+                id_key,
+                title,
+                format!(
+                    "Profile .claude directory at {} is a symlink (isolation breach)",
+                    claude_dir.display()
+                ),
+                "Remove the symlink and launch a session to recreate an isolated .claude/ directory.",
+            ));
+            return;
+        }
+        Ok(meta) if meta.is_dir() => {}
+        _ => {
+            checks.push(CheckResult::fail(
+                id_key,
+                title,
+                format!(
+                    "Isolated .claude directory missing at {}",
+                    claude_dir.display()
+                ),
+                "Launch a Claude session with this account to initialize .claude/.",
+            ));
+            return;
+        }
+    }
+
+    if let Ok(entries) = std::fs::read_dir(profile_dir) {
+        for entry in entries.flatten() {
+            let file_name = entry.file_name();
+            let Some(name_str) = file_name.to_str() else {
+                continue;
+            };
+            if name_str == ".claude" || !crate::claude_auth::is_excluded_home_entry(name_str) {
+                continue;
+            }
+            let p = entry.path();
+            if let Ok(meta) = std::fs::symlink_metadata(&p) {
+                if meta.file_type().is_symlink() {
+                    checks.push(CheckResult::fail(
+                        id_key,
+                        title,
+                        format!(
+                            "Excluded Claude/host state path {} is a symlink to host state",
+                            p.display()
+                        ),
+                        "Remove the symlink so host Claude or credential state cannot bleed into this account.",
+                    ));
+                    return;
+                }
+            }
+        }
+    }
+
+    checks.push(CheckResult::pass(
+        id_key,
+        title,
+        format!("Isolated Claude profile valid at {}", profile_dir.display()),
+    ));
+}
+
+fn check_claude_credential_for_account(
+    a: &AccountRecord,
+    creds_base: &Path,
+    checks: &mut Vec<CheckResult>,
+) {
+    let id_key = format!("credential.{}", a.id);
+    let title = format!("Claude credential for account \"{}\"", a.label);
+    let cref = a.credential_ref.trim();
+
+    if let Some(id) = cref.strip_prefix("ref:claude:") {
+        if id.is_empty()
+            || !id
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+        {
+            checks.push(CheckResult::fail(
+                id_key,
+                title,
+                format!("Malformed Claude credential reference '{cref}'"),
+                "Remove and re-add this account via `ac login --provider claude`.",
+            ));
+            return;
+        }
+        let cred_path = creds_base.join(format!("claude_{id}.json"));
+        if !cred_path.is_file() {
+            checks.push(CheckResult::fail(
+                id_key,
+                title,
+                format!("Credential file {} not found", cred_path.display()),
+                "Re-add this account via `ac login --provider claude`.",
+            ));
+            return;
+        }
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            if let Ok(meta) = cred_path.metadata() {
+                let mode = meta.permissions().mode() & 0o777;
+                if mode & 0o077 != 0 {
+                    checks.push(CheckResult::warn(
+                        format!("{id_key}.perm"),
+                        format!("Credential permissions for \"{}\"", a.label),
+                        format!(
+                            "Credential file permissions are 0{:o} (recommended: 0600)",
+                            mode
+                        ),
+                        format!("Run `chmod 0600 {}`.", cred_path.display()),
+                    ));
+                }
+            }
+        }
+
+        match crate::credentials::load_credential(&cred_path) {
+            Ok(cred) => match cred.auth_mode.as_str() {
+                "api_key" => {
+                    let has_tok = cred
+                        .token
+                        .as_deref()
+                        .map(|t| !t.trim().is_empty())
+                        .unwrap_or(false);
+                    if has_tok {
+                        checks.push(CheckResult::pass(
+                            id_key,
+                            title,
+                            "Valid Claude API key credential".to_string(),
+                        ));
+                    } else {
+                        checks.push(CheckResult::fail(
+                            id_key,
+                            title,
+                            "Claude API key credential has an empty token".to_string(),
+                            "Remove and re-add this account via `ac login --provider claude`.",
+                        ));
+                    }
+                }
+                "oauth_profile" => {
+                    checks.push(CheckResult::pass(
+                        id_key,
+                        title,
+                        "Valid Claude OAuth profile credential".to_string(),
+                    ));
+                }
+                other => {
+                    checks.push(CheckResult::fail(
+                        id_key,
+                        title,
+                        format!("Unsupported Claude auth_mode '{other}'"),
+                        "Remove and re-add this account via `ac login --provider claude`.",
+                    ));
+                }
+            },
+            Err(_) => {
+                checks.push(CheckResult::fail(
+                    id_key,
+                    title,
+                    format!(
+                        "Credential file {} is corrupted / invalid JSON",
+                        cred_path.display()
+                    ),
+                    "Remove and re-add this account via `ac login --provider claude`.",
+                ));
+            }
+        }
+    } else if let Some(var_name) = cref.strip_prefix("env:") {
+        let var_name = var_name.trim();
+        if var_name.is_empty() {
+            checks.push(CheckResult::fail(
+                id_key,
+                title,
+                "Malformed env: credential reference (empty variable name)".to_string(),
+                "Update the account credential_ref to a valid env:<VAR> name.",
+            ));
+        } else if std::env::var(var_name)
+            .ok()
+            .filter(|v| !v.trim().is_empty())
+            .is_some()
+        {
+            checks.push(CheckResult::pass(
+                id_key,
+                title,
+                format!("Environment credential `{var_name}` is set"),
+            ));
+        } else {
+            checks.push(CheckResult::warn(
+                id_key,
+                title,
+                format!("Environment credential `{var_name}` is not currently set"),
+                format!("Export `{var_name}` before starting sessions for this account."),
+            ));
+        }
+    } else {
+        checks.push(CheckResult::pass(
+            id_key,
+            title,
+            "Host/profile-managed Claude credential reference".to_string(),
+        ));
     }
 }
 

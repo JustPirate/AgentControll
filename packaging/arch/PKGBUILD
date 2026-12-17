@@ -1,0 +1,43 @@
+# Maintainer: AgentControll contributors <https://github.com/JustPirate/AgentControll>
+pkgname=agentcontroll
+pkgver=1.1.0
+pkgrel=1
+pkgdesc="Local-first control plane for coding agents (Antigravity, Claude Code, Codex, Devin CLI)"
+arch=('x86_64' 'aarch64')
+url="https://github.com/JustPirate/AgentControll"
+license=('MIT')
+depends=('gcc-libs' 'glibc')
+makedepends=('cargo')
+optdepends=('bubblewrap: kernel-enforced filesystem sandboxing')
+source=("${pkgname}-${pkgver}.tar.gz::${url}/archive/refs/tags/v${pkgver}.tar.gz")
+sha256sums=('SKIP')
+
+prepare() {
+  cd "AgentControll-${pkgver}"
+  export RUSTUP_TOOLCHAIN=stable
+  cargo fetch --locked --target "$(rustc -vV | sed -n 's/host: //p')"
+}
+
+build() {
+  cd "AgentControll-${pkgver}"
+  export RUSTUP_TOOLCHAIN=stable
+  export CARGO_TARGET_DIR=target
+  cargo build --frozen --release --workspace
+}
+
+check() {
+  cd "AgentControll-${pkgver}"
+  export RUSTUP_TOOLCHAIN=stable
+  export CARGO_TARGET_DIR=target
+  cargo test --frozen --workspace
+}
+
+package() {
+  cd "AgentControll-${pkgver}"
+  install -Dm755 target/release/agentcontroll "${pkgdir}/usr/bin/agentcontroll"
+  install -Dm755 target/release/agent-control "${pkgdir}/usr/bin/agent-control"
+  install -Dm755 target/release/ac "${pkgdir}/usr/bin/ac"
+  install -Dm755 target/release/agentcontrold "${pkgdir}/usr/bin/agentcontrold"
+  install -Dm644 LICENSE "${pkgdir}/usr/share/licenses/${pkgname}/LICENSE"
+  install -Dm644 README.md "${pkgdir}/usr/share/doc/${pkgname}/README.md"
+}

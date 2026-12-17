@@ -1,19 +1,20 @@
 //! API Client for communicating with the Agent Control daemon over Unix socket.
 
+use ac_core::{
+    platform::ipc::{split_stream, IpcStream},
+    types::{
+        Account, AccountAvailability, AgentEvent, AgentSession, ApiRequest, ApiResponse, Id,
+        Interaction, PolicyDecision, Project, SessionSnapshot,
+    },
+};
 use serde_json::json;
 use std::path::{Path, PathBuf};
 use thiserror::Error;
 use tokio::{
     io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
-    net::UnixStream,
     sync::mpsc,
 };
 use tracing::{debug, warn};
-
-use ac_core::types::{
-    Account, AccountAvailability, AgentEvent, AgentSession, ApiRequest, ApiResponse, Id,
-    Interaction, PolicyDecision, Project, SessionSnapshot,
-};
 
 #[derive(Debug, Error)]
 pub enum ClientError {
@@ -51,7 +52,7 @@ impl ApiClient {
 
     /// Check if the daemon is currently reachable.
     pub async fn check_daemon(&self) -> bool {
-        UnixStream::connect(&self.socket_path).await.is_ok()
+        IpcStream::connect(&self.socket_path).await.is_ok()
     }
 
     /// Send an API command and return the parsed `ApiResponse`.
@@ -60,11 +61,11 @@ impl ApiClient {
         cmd: &str,
         params: serde_json::Value,
     ) -> Result<ApiResponse, ClientError> {
-        let stream = UnixStream::connect(&self.socket_path)
+        let stream = IpcStream::connect(&self.socket_path)
             .await
             .map_err(|e| ClientError::DaemonUnavailable(self.socket_path.clone(), e.to_string()))?;
 
-        let (read_half, mut write_half) = stream.into_split();
+        let (read_half, mut write_half) = split_stream(stream);
 
         let req = ApiRequest {
             v: 1,
@@ -98,11 +99,11 @@ impl ApiClient {
     /// Subscribe to live daemon events via streaming connection.
     /// Returns a receiver for incoming `AgentEvent`s.
     pub async fn subscribe_events(&self) -> Result<mpsc::Receiver<AgentEvent>, ClientError> {
-        let stream = UnixStream::connect(&self.socket_path)
+        let stream = IpcStream::connect(&self.socket_path)
             .await
             .map_err(|e| ClientError::DaemonUnavailable(self.socket_path.clone(), e.to_string()))?;
 
-        let (read_half, mut write_half) = stream.into_split();
+        let (read_half, mut write_half) = split_stream(stream);
 
         let req = ApiRequest {
             v: 1,
@@ -190,12 +191,38 @@ impl ApiClient {
         account_id: Option<&Id>,
         launch: Option<&ac_core::agy_launch::AgyLaunchOptions>,
     ) -> Result<Id, ClientError> {
+        self.create_session_with_preset(
+            task,
+            Some(agent_type),
+            project_id,
+            account_id,
+            launch,
+            None,
+        )
+        .await
+    }
+
+    /// Create a session with optional preset and launch options.
+    pub async fn create_session_with_preset(
+        &self,
+        task: &str,
+        agent_type: Option<&str>,
+        project_id: Option<&Id>,
+        account_id: Option<&Id>,
+        launch: Option<&ac_core::agy_launch::AgyLaunchOptions>,
+        preset: Option<&str>,
+    ) -> Result<Id, ClientError> {
         let mut params = json!({
             "task_description": task,
-            "agent_type": agent_type,
             "project_id": project_id,
             "account_id": account_id,
         });
+        if let Some(at) = agent_type {
+            params["agent_type"] = json!(at);
+        }
+        if let Some(p) = preset {
+            params["preset"] = json!(p);
+        }
         if let Ok((cols, rows)) = crossterm::terminal::size() {
             params["rows"] = json!(rows.saturating_sub(2).max(1));
             params["cols"] = json!(cols.max(1));
@@ -223,6 +250,17 @@ impl ApiClient {
                 message: "Missing session_id in response".into(),
             })?;
         Ok(sid)
+    }
+
+    pub async fn list_presets(&self) -> Result<Vec<ac_core::presets::SessionPreset>, ClientError> {
+        let resp = self.send_request("preset.list", json!({})).await?;
+        let presets = resp
+            .result
+            .and_then(|r| r.get("presets").cloned())
+            .map(serde_json::from_value::<Vec<ac_core::presets::SessionPreset>>)
+            .transpose()?
+            .unwrap_or_default();
+        Ok(presets)
     }
 
     pub async fn start_session(&self, id: &Id) -> Result<(), ClientError> {
@@ -511,6 +549,26 @@ impl ApiClient {
                 json!({
                     "session_id": session_id,
                     "limit": limit,
+                }),
+            )
+            .await?;
+        let events = resp
+            .result
+            .and_then(|r| r.get("events").cloned())
+            .map(serde_json::from_value::<Vec<AgentEvent>>)
+            .transpose()?
+            .unwrap_or_default();
+        Ok(events)
+    }
+
+    /// Fetch the most recent `limit` events in descending sequence order (newest-first).
+    pub async fn query_latest_events(&self, limit: u64) -> Result<Vec<AgentEvent>, ClientError> {
+        let resp = self
+            .send_request(
+                "events.query",
+                json!({
+                    "limit": limit,
+                    "latest": true,
                 }),
             )
             .await?;

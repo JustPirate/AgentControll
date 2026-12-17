@@ -25,10 +25,7 @@ pub struct AccountStore {
 
 impl AccountStore {
     pub fn open(path: &Path) -> Result<Self> {
-        if let Some(p) = path.parent() {
-            std::fs::create_dir_all(p)?;
-        }
-        let conn = Connection::open(path)?;
+        let conn = crate::open_sqlite_connection(path)?;
         let s = Self { conn };
         s.init_schema()?;
         Ok(s)
@@ -332,17 +329,10 @@ impl AccountManager {
         id: &Id,
         cooldown_until: Option<chrono::DateTime<Utc>>,
     ) -> Result<()> {
-        {
-            let account = self
-                .accounts
-                .get_mut(&id.0)
-                .ok_or_else(|| anyhow::anyhow!("Account not found: {}", id))?;
+        self.mutate_and_persist(id, |account| {
             account.state = AccountState::RateLimited;
             account.cooldown_until = cooldown_until;
-            account.updated_at = Utc::now();
-        }
-        let account = self.accounts.get(&id.0).unwrap();
-        self.store.update(account)?;
+        })?;
         warn!("Account {} rate-limited until {:?}", id, cooldown_until);
         Ok(())
     }
@@ -356,17 +346,10 @@ impl AccountManager {
 
     /// Start a cooldown period (transitions to Cooldown state).
     pub fn start_cooldown(&mut self, id: &Id, cooldown_until: chrono::DateTime<Utc>) -> Result<()> {
-        {
-            let account = self
-                .accounts
-                .get_mut(&id.0)
-                .ok_or_else(|| anyhow::anyhow!("Account not found: {}", id))?;
+        self.mutate_and_persist(id, |account| {
             account.state = AccountState::Cooldown;
             account.cooldown_until = Some(cooldown_until);
-            account.updated_at = Utc::now();
-        }
-        let account = self.accounts.get(&id.0).unwrap();
-        self.store.update(account)?;
+        })?;
         info!("Account {} in cooldown until {}", id, cooldown_until);
         Ok(())
     }
@@ -374,7 +357,7 @@ impl AccountManager {
     /// Expire a cooldown: if `cooldown_until` has passed, transitions back to Active.
     /// Returns true if the cooldown was cleared.
     pub fn maybe_expire_cooldown(&mut self, id: &Id) -> Result<bool> {
-        let (should_clear, _) = {
+        let should_clear = {
             let account = self
                 .accounts
                 .get(&id.0)
@@ -387,17 +370,13 @@ impl AccountManager {
                 .cooldown_until
                 .map(|t| Utc::now() >= t)
                 .unwrap_or(false);
-            (in_cooldown && expired, account.id.clone())
+            in_cooldown && expired
         };
         if should_clear {
-            self.set_state(id, AccountState::Active)?;
-            {
-                let account = self.accounts.get_mut(&id.0).unwrap();
+            self.mutate_and_persist(id, |account| {
+                account.state = AccountState::Active;
                 account.cooldown_until = None;
-                account.updated_at = Utc::now();
-            }
-            let account = self.accounts.get(&id.0).unwrap();
-            self.store.update(account)?;
+            })?;
             info!("Account {} cooldown expired → Active", id);
             return Ok(true);
         }
@@ -408,27 +387,19 @@ impl AccountManager {
 
     /// Increment active_session_count when a session is assigned.
     pub fn increment_sessions(&mut self, id: &Id) -> Result<()> {
-        let account = self
-            .accounts
-            .get_mut(&id.0)
-            .ok_or_else(|| anyhow::anyhow!("Account not found: {}", id))?;
-        account.active_session_count = account.active_session_count.saturating_add(1);
-        account.updated_at = Utc::now();
-        self.store.update(account)?;
-        debug!("Account {} sessions: {}", id, account.active_session_count);
+        let updated = self.mutate_and_persist(id, |account| {
+            account.active_session_count = account.active_session_count.saturating_add(1);
+        })?;
+        debug!("Account {} sessions: {}", id, updated.active_session_count);
         Ok(())
     }
 
     /// Decrement active_session_count when a session terminates.
     pub fn decrement_sessions(&mut self, id: &Id) -> Result<()> {
-        let account = self
-            .accounts
-            .get_mut(&id.0)
-            .ok_or_else(|| anyhow::anyhow!("Account not found: {}", id))?;
-        account.active_session_count = account.active_session_count.saturating_sub(1);
-        account.updated_at = Utc::now();
-        self.store.update(account)?;
-        debug!("Account {} sessions: {}", id, account.active_session_count);
+        let updated = self.mutate_and_persist(id, |account| {
+            account.active_session_count = account.active_session_count.saturating_sub(1);
+        })?;
+        debug!("Account {} sessions: {}", id, updated.active_session_count);
         Ok(())
     }
 
@@ -578,7 +549,8 @@ impl AccountManager {
                 if !a.supports_agent_type(at) {
                     reason = Some(format!("Does not support agent_type '{}'", at));
                 }
-            } else if !tags.is_empty() && !tags.iter().any(|t| a.tags.contains(t)) {
+            }
+            if reason.is_none() && !tags.is_empty() && !tags.iter().any(|t| a.tags.contains(t)) {
                 reason = Some(format!("Missing required tags: {:?}", tags));
             }
 
@@ -603,14 +575,28 @@ impl AccountManager {
 
     // ── Helpers ───────────────────────────────────────────────────────────
 
-    fn set_state(&mut self, id: &Id, state: AccountState) -> Result<()> {
-        let account = self
+    /// Clone an account, apply `mutate`, persist to SQLite FIRST, and commit in-memory only on success.
+    fn mutate_and_persist(
+        &mut self,
+        id: &Id,
+        mutate: impl FnOnce(&mut Account),
+    ) -> Result<Account> {
+        let mut updated = self
             .accounts
-            .get_mut(&id.0)
-            .ok_or_else(|| anyhow::anyhow!("Account not found: {}", id))?;
-        account.state = state;
-        account.updated_at = Utc::now();
-        self.store.update(account)?;
+            .get(&id.0)
+            .ok_or_else(|| anyhow::anyhow!("Account not found: {}", id))?
+            .clone();
+        mutate(&mut updated);
+        updated.updated_at = Utc::now();
+        self.store.update(&updated)?;
+        self.accounts.insert(id.0.clone(), updated.clone());
+        Ok(updated)
+    }
+
+    fn set_state(&mut self, id: &Id, state: AccountState) -> Result<()> {
+        self.mutate_and_persist(id, |account| {
+            account.state = state;
+        })?;
         Ok(())
     }
 
@@ -640,6 +626,11 @@ pub struct AccountManagerHandle(pub Arc<Mutex<AccountManager>>);
 impl AccountManagerHandle {
     pub fn new(mgr: AccountManager) -> Self {
         Self(Arc::new(Mutex::new(mgr)))
+    }
+
+    /// Acquire the inner mutex, recovering if a prior holder panicked.
+    pub fn lock(&self) -> std::sync::MutexGuard<'_, AccountManager> {
+        crate::lock_or_recover(&self.0, "AccountManager")
     }
 }
 
@@ -909,7 +900,10 @@ mod tests {
 
         // Lookup by ID and case-insensitive unambiguous label works regardless of state/cap
         assert_eq!(mgr.resolve_account(&id_disabled.0).unwrap().id, id_disabled);
-        assert_eq!(mgr.resolve_account("disabled work").unwrap().id, id_disabled);
+        assert_eq!(
+            mgr.resolve_account("disabled work").unwrap().id,
+            id_disabled
+        );
         assert_eq!(
             mgr.resolve_account("RATELIMITED PERSONAL").unwrap().id,
             id_rate_limited
@@ -949,5 +943,73 @@ mod tests {
             .contains("AmbiguousAccount"));
         // Exact ID still resolves unambiguously
         assert_eq!(mgr.resolve_account(&id_dup1.0).unwrap().id, id_dup1);
+    }
+
+    #[test]
+    fn handle_lock_recovers_after_poison() {
+        let store = AccountStore::open_in_memory().unwrap();
+        let handle = AccountManagerHandle::new(AccountManager::new(store).unwrap());
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _g = handle.0.lock().unwrap();
+            panic!("simulated account manager panic");
+        }));
+        assert!(handle.lock().list(None, &[]).is_empty());
+    }
+
+    #[test]
+    fn query_availability_enforces_tags_when_agent_type_matches() {
+        let store = AccountStore::open_in_memory().unwrap();
+        let mut mgr = AccountManager::new(store).unwrap();
+        let no_tag = make_account("NoProdTag", vec!["staging"]);
+        mgr.register(no_tag).unwrap();
+
+        let with_tag = make_account("HasProdTag", vec!["prod"]);
+        mgr.register(with_tag).unwrap();
+
+        let avail = mgr.query_availability(Some("mock"), &["prod".into()]);
+        assert_eq!(avail.len(), 2);
+        let no_tag_res = avail.iter().find(|a| a.label == "NoProdTag").unwrap();
+        assert!(!no_tag_res.is_available);
+        assert!(no_tag_res
+            .reason
+            .as_deref()
+            .unwrap_or("")
+            .contains("Missing required tags"));
+
+        let has_tag_res = avail.iter().find(|a| a.label == "HasProdTag").unwrap();
+        assert!(has_tag_res.is_available);
+    }
+
+    #[test]
+    fn store_failure_preserves_in_memory_account_state_and_session_counts() {
+        let mut mgr = manager();
+        let aid = mgr.register(make_account("AtomicAcct", vec![])).unwrap();
+
+        mgr.store
+            .conn
+            .execute_batch(
+                "CREATE TRIGGER fail_acct_update BEFORE UPDATE ON accounts
+                 BEGIN SELECT RAISE(ABORT, 'simulated account write failure'); END;",
+            )
+            .unwrap();
+
+        assert!(mgr.increment_sessions(&aid).is_err());
+        assert_eq!(mgr.get(&aid).unwrap().active_session_count, 0);
+
+        assert!(mgr.apply_rate_limit(&aid, None).is_err());
+        assert_eq!(mgr.get(&aid).unwrap().state, AccountState::Active);
+
+        assert!(mgr.start_cooldown(&aid, Utc::now()).is_err());
+        assert_eq!(mgr.get(&aid).unwrap().state, AccountState::Active);
+
+        assert!(mgr.mark_exhausted(&aid).is_err());
+        assert_eq!(mgr.get(&aid).unwrap().state, AccountState::Active);
+
+        mgr.store
+            .conn
+            .execute_batch("DROP TRIGGER fail_acct_update;")
+            .unwrap();
+        mgr.increment_sessions(&aid).unwrap();
+        assert_eq!(mgr.get(&aid).unwrap().active_session_count, 1);
     }
 }

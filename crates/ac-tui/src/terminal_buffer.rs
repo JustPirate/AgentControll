@@ -16,6 +16,7 @@
 //! - Bounded ring-buffer / scrollback capacity (up to 5,000 lines)
 //! - Follow mode with auto-scroll and manual scroll navigation (Up, Down, PgUp, PgDn, Home, End)
 
+use std::borrow::Cow;
 use std::path::{Path, PathBuf};
 
 use ratatui::{
@@ -30,11 +31,17 @@ fn percent_decode(input: &str) -> String {
     let bytes = input.as_bytes();
     let mut i = 0;
     while i < bytes.len() {
-        if bytes[i] == b'%' && i + 2 < bytes.len() {
-            if let Ok(val) = u8::from_str_radix(&input[i + 1..i + 3], 16) {
-                output.push(val);
-                i += 3;
-                continue;
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && bytes[i + 1].is_ascii_hexdigit()
+            && bytes[i + 2].is_ascii_hexdigit()
+        {
+            if let Ok(hex) = std::str::from_utf8(&bytes[i + 1..i + 3]) {
+                if let Ok(val) = u8::from_str_radix(hex, 16) {
+                    output.push(val);
+                    i += 3;
+                    continue;
+                }
             }
         }
         output.push(bytes[i]);
@@ -418,7 +425,7 @@ pub fn chars_to_ratatui_line_with_search_and_selection(
             cell_style = cell_style.add_modifier(Modifier::UNDERLINED);
         }
 
-        let is_selected = selection.map_or(false, |sel| sel.contains(buf_row, abs_col));
+        let is_selected = selection.is_some_and(|sel| sel.contains(buf_row, abs_col));
         if is_selected {
             cell_style = Style::default()
                 .bg(Color::Rgb(60, 95, 145))
@@ -597,6 +604,7 @@ impl TerminalBuffer {
 
     pub fn clear(&mut self) {
         self.alt = None;
+        self.alt_active = None;
         self.lines.clear();
         self.cursor_row = 0;
         self.cursor_col = 0;
@@ -1278,12 +1286,29 @@ impl TerminalBuffer {
     }
 
     /// Force the alternate-screen state, e.g. after syncing from event history.
-    /// Does not touch the rendered lines — the child keeps drawing either way.
+    /// Does not discard existing lines when activating, but normalizes the grid to rows×cols.
     pub fn force_alt_screen(&mut self, active: bool) {
         self.alt_active = Some(active);
-        if !active {
+        if active {
+            self.normalize_alt_grid();
+        } else {
             self.alt = None;
         }
+    }
+
+    fn normalize_alt_grid(&mut self) {
+        let rows = self.rows.max(1);
+        let cols = self.cols.max(1);
+        self.rows = rows;
+        self.cols = cols;
+        self.scroll_region = None;
+        self.wrap_pending = false;
+        self.lines.resize_with(rows, TerminalLine::new);
+        for line in &mut self.lines {
+            line.truncate(cols);
+        }
+        self.cursor_row = self.cursor_row.min(rows - 1);
+        self.cursor_col = self.cursor_col.min(cols - 1);
     }
 
     /// Whether the slash-command completion popup is currently open and visible on the screen.
@@ -1315,12 +1340,7 @@ impl TerminalBuffer {
         self.scroll_region = None;
         self.wrap_pending = false;
         if self.in_alt_screen() {
-            self.lines.resize_with(rows, TerminalLine::new);
-            for line in &mut self.lines {
-                line.truncate(cols);
-            }
-            self.cursor_row = self.cursor_row.min(rows - 1);
-            self.cursor_col = self.cursor_col.min(cols - 1);
+            self.normalize_alt_grid();
         }
     }
 
@@ -1499,12 +1519,13 @@ impl TerminalBuffer {
 
     /// Push raw PTY text chunk into the virtual terminal buffer.
     pub fn push_str(&mut self, text: &str) {
-        let input = if self.pending_esc.is_empty() {
-            text.to_string()
+        const MAX_ESC_SEQ_LEN: usize = 16 * 1024;
+        let input: Cow<'_, str> = if self.pending_esc.is_empty() {
+            Cow::Borrowed(text)
         } else {
             let mut combined = std::mem::take(&mut self.pending_esc);
             combined.push_str(text);
-            combined
+            Cow::Owned(combined)
         };
 
         let mut chars = input.chars().peekable();
@@ -1515,12 +1536,17 @@ impl TerminalBuffer {
                     // Escape sequence encountered
                     let mut esc_seq = String::from("\x1b");
                     let mut complete = false;
+                    let mut overflowed = false;
 
                     match chars.peek() {
                         Some(&'[') => {
                             // CSI sequence: \x1b[ ... final_byte
                             esc_seq.push(chars.next().unwrap());
                             while let Some(&next_c) = chars.peek() {
+                                if esc_seq.len() >= MAX_ESC_SEQ_LEN {
+                                    overflowed = true;
+                                    break;
+                                }
                                 esc_seq.push(chars.next().unwrap());
                                 if (0x40..=0x7E).contains(&(next_c as u32)) {
                                     complete = true;
@@ -1532,6 +1558,10 @@ impl TerminalBuffer {
                             // OSC / DCS / APC / PM / SOS string: terminated by BEL or ST (\x1b\)
                             esc_seq.push(chars.next().unwrap());
                             while let Some(&next_c) = chars.peek() {
+                                if esc_seq.len() >= MAX_ESC_SEQ_LEN {
+                                    overflowed = true;
+                                    break;
+                                }
                                 esc_seq.push(chars.next().unwrap());
                                 if next_c == '\x07' {
                                     complete = true;
@@ -1563,9 +1593,14 @@ impl TerminalBuffer {
                         }
                     }
 
-                    if !complete {
+                    if overflowed {
+                        // Discard malformed unterminated escape sequences beyond MAX_ESC_SEQ_LEN
+                        self.pending_esc.clear();
+                    } else if !complete {
                         // Sequence not completed within this chunk, buffer it for next chunk
-                        self.pending_esc = esc_seq;
+                        if esc_seq.len() < MAX_ESC_SEQ_LEN {
+                            self.pending_esc = esc_seq;
+                        }
                         break;
                     } else {
                         self.handle_escape_sequence(&esc_seq);
@@ -1705,9 +1740,8 @@ impl TerminalBuffer {
             _ => {}
         }
 
-        if seq.starts_with("\x1b]") {
+        if let Some(osc_body) = seq.strip_prefix("\x1b]") {
             // OSC sequence (Operating System Command)
-            let osc_body = &seq[2..];
             let osc_content = if let Some(stripped) = osc_body.strip_suffix("\x1b\\") {
                 stripped
             } else if let Some(stripped) = osc_body.strip_suffix('\x07') {
@@ -2551,11 +2585,29 @@ impl TerminalBuffer {
         }
     }
 
-    /// User scrolled up by `delta` lines.
+    fn line_at(&self, idx: usize) -> Option<&TerminalLine> {
+        if self.in_alt_screen() {
+            if idx < self.alt_scrollback.len() {
+                self.alt_scrollback.get(idx)
+            } else {
+                self.lines.get(idx - self.alt_scrollback.len())
+            }
+        } else {
+            self.lines.get(idx)
+        }
+    }
+
+    /// User scrolled up by `delta` lines (clamped against `self.rows`).
     pub fn scroll_up(&mut self, delta: usize) {
+        self.scroll_up_with_height(delta, self.rows);
+    }
+
+    /// User scrolled up by `delta` lines using the active `viewport_height`.
+    pub fn scroll_up_with_height(&mut self, delta: usize, viewport_height: usize) {
         let total = self.total_lines();
+        let vh = viewport_height.max(1);
         self.follow = false;
-        let max_offset = total.saturating_sub(self.rows);
+        let max_offset = total.saturating_sub(vh);
         if max_offset > 0 {
             self.scroll_offset = (self.scroll_offset + delta).min(max_offset);
         } else {
@@ -2563,9 +2615,15 @@ impl TerminalBuffer {
         }
     }
 
-    /// User scrolled down by `delta` lines.
+    /// User scrolled down by `delta` lines (clamped against `self.rows`).
     pub fn scroll_down(&mut self, delta: usize) {
-        let max_offset = self.total_lines().saturating_sub(self.rows);
+        self.scroll_down_with_height(delta, self.rows);
+    }
+
+    /// User scrolled down by `delta` lines using the active `viewport_height`.
+    pub fn scroll_down_with_height(&mut self, delta: usize, viewport_height: usize) {
+        let vh = viewport_height.max(1);
+        let max_offset = self.total_lines().saturating_sub(vh);
         let current = if max_offset > 0 {
             self.scroll_offset.min(max_offset)
         } else {
@@ -2579,18 +2637,24 @@ impl TerminalBuffer {
         }
     }
 
-    /// User scrolled to the very top (Home).
-    pub fn scroll_to_top(&mut self) {
+    /// User scrolled to the very top (Home) using the active `viewport_height`.
+    pub fn scroll_to_top_with_height(&mut self, viewport_height: usize) {
         let total = self.total_lines();
+        let vh = viewport_height.max(1);
         if total > 0 {
             self.follow = false;
-            let max_offset = total.saturating_sub(self.rows);
+            let max_offset = total.saturating_sub(vh);
             if max_offset > 0 {
                 self.scroll_offset = max_offset;
             } else {
                 self.scroll_offset = total.saturating_sub(1);
             }
         }
+    }
+
+    /// User scrolled to the very top (Home).
+    pub fn scroll_to_top(&mut self) {
+        self.scroll_to_top_with_height(self.rows);
     }
 
     /// User scrolled to the bottom (End).
@@ -2630,13 +2694,15 @@ impl TerminalBuffer {
         let mut result = Vec::with_capacity(end_line.saturating_sub(start_line));
 
         for i in start_line..end_line {
-            result.push(chars_to_ratatui_line_with_search_and_selection(
-                &self.lines[i].chars,
-                0,
-                i,
-                &self.search,
-                self.selection.as_ref(),
-            ));
+            if let Some(line) = self.line_at(i) {
+                result.push(chars_to_ratatui_line_with_search_and_selection(
+                    &line.chars,
+                    0,
+                    i,
+                    &self.search,
+                    self.selection.as_ref(),
+                ));
+            }
         }
 
         (
@@ -2699,23 +2765,17 @@ impl TerminalBuffer {
         let end_line = total.saturating_sub(effective_offset);
         let start_line = end_line.saturating_sub(viewport_height);
 
-        let get_line = |idx: usize| -> &TerminalLine {
-            if idx < self.alt_scrollback.len() {
-                &self.alt_scrollback[idx]
-            } else {
-                &self.lines[idx - self.alt_scrollback.len()]
-            }
-        };
-
         let mut result = Vec::with_capacity(end_line.saturating_sub(start_line));
         for i in start_line..end_line {
-            result.push(chars_to_ratatui_line_with_search_and_selection(
-                &get_line(i).chars,
-                0,
-                i,
-                &self.search,
-                self.selection.as_ref(),
-            ));
+            if let Some(line) = self.line_at(i) {
+                result.push(chars_to_ratatui_line_with_search_and_selection(
+                    &line.chars,
+                    0,
+                    i,
+                    &self.search,
+                    self.selection.as_ref(),
+                ));
+            }
         }
         result.resize(viewport_height, Line::from(""));
 
@@ -2887,8 +2947,8 @@ impl TerminalBuffer {
         let start_idx = end_idx.saturating_sub(viewport_height);
 
         let mut result_lines = Vec::with_capacity(viewport_height);
-        for i in start_idx..end_idx {
-            result_lines.push(visual_lines[i].line.clone());
+        for v_line in &visual_lines[start_idx..end_idx] {
+            result_lines.push(v_line.line.clone());
         }
 
         // Fill remaining viewport space with blank lines to ensure clean redraws
@@ -2929,7 +2989,9 @@ impl TerminalBuffer {
         let total = self.total_lines();
         let start = total.saturating_sub(n);
         for i in start..total {
-            lines.push(self.lines[i].to_plain_string());
+            if let Some(line) = self.line_at(i) {
+                lines.push(line.to_plain_string());
+            }
         }
         lines
     }
@@ -3777,5 +3839,101 @@ mod tests {
         // Query sequence (?) should be safely ignored
         buf.push_str("\x1b]52;c;?\x07");
         assert_eq!(buf.last_clipboard(), Some("Hello, Ghostty!"));
+    }
+
+    #[test]
+    fn clear_in_alt_screen_resets_alt_state_without_panic() {
+        let mut buf = TerminalBuffer::new(100);
+        buf.resize(10, 40);
+        buf.push_str("\x1b[?1049hhello alt");
+        assert!(buf.in_alt_screen());
+
+        // Clear (e.g., Ctrl+L or RIS) while in alt-screen must not leave
+        // alt_active = Some(true) with an empty self.lines Vec.
+        buf.clear();
+        assert!(!buf.in_alt_screen());
+        buf.push_str("after clear\x1b[2J\x1b[1;1Hok");
+        assert_eq!(row(&buf, 0), "ok");
+
+        // Full terminal reset escape (\x1bc) must likewise be safe in alt-screen.
+        buf.push_str("\x1b[?1049halt\x1bc\x1b[Jrecovered");
+        assert!(!buf.in_alt_screen());
+        assert_eq!(row(&buf, 0), "recovered");
+    }
+
+    #[test]
+    fn force_alt_screen_normalizes_empty_or_oversized_grid() {
+        let mut buf = TerminalBuffer::new(100);
+        buf.resize(12, 30);
+        // Simulate mid-stream attach on an empty buffer.
+        buf.force_alt_screen(true);
+        assert!(buf.in_alt_screen());
+        assert_eq!(buf.lines.len(), 12);
+
+        // Cursor addressing, printing, and CSI J must not panic.
+        buf.push_str("\x1b[12;25Hxy\x1b[1;1H\x1b[0Jtop");
+        assert_eq!(row(&buf, 0), "top");
+
+        // Also ensure shrinking / clamping works when cursor was out of alt bounds.
+        let mut oversized = TerminalBuffer::new(100);
+        oversized.resize(5, 10);
+        oversized.push_str("1\n2\n3\n4\n5\n6\n7\n0123456789ABCDEF");
+        oversized.force_alt_screen(true);
+        assert_eq!(oversized.lines.len(), 5);
+        oversized.push_str("\x1b[2J\x1b[5;10HZ");
+        assert_eq!(row(&oversized, 4), "         Z");
+    }
+
+    #[test]
+    fn percent_decode_and_osc7_handle_multibyte_after_percent() {
+        assert_eq!(percent_decode("/tmp/%20dir/%🦀/a%é"), "/tmp/ dir/%🦀/a%é");
+
+        let mut buf = TerminalBuffer::new(100);
+        buf.push_str("\x1b]7;file://localhost/tmp/%20🦀/test%é\x07");
+        assert_eq!(buf.cwd(), Some(std::path::Path::new("/tmp/ 🦀/test%é")));
+    }
+
+    #[test]
+    fn alt_scrollback_works_in_get_visible_lines_and_recent_plain_lines() {
+        let mut buf = alt(3, 20);
+        // Push lines causing alt_scrollback to populate while in alt-screen
+        buf.push_str("scroll-1\r\nscroll-2\r\nvisible-1\r\nvisible-2\r\nvisible-3");
+        assert!(!buf.alt_scrollback.is_empty());
+
+        let (visible, info) = buf.get_visible_lines(3);
+        assert_eq!(visible.len(), 3);
+        assert_eq!(info.total_lines, buf.total_lines());
+
+        let recent = buf.get_recent_plain_lines(10);
+        assert_eq!(recent.len(), buf.total_lines());
+        assert!(recent.iter().any(|l| l.contains("scroll-1")));
+        assert!(recent.iter().any(|l| l.contains("visible-3")));
+    }
+
+    #[test]
+    fn push_str_bounds_unterminated_escape_sequences() {
+        let mut buf = TerminalBuffer::new(50);
+        let huge_unterminated = format!("\x1b]0;{}", "x".repeat(20 * 1024));
+        buf.push_str(&huge_unterminated);
+        assert!(buf.pending_esc.is_empty());
+        buf.push_str("after");
+        assert!(buf.get_recent_plain_lines(5).join("\n").contains("after"));
+    }
+
+    #[test]
+    fn scroll_with_height_avoids_overshoot_when_viewport_smaller_than_rows() {
+        let mut buf = TerminalBuffer::new(100);
+        buf.resize(24, 80);
+        for i in 0..30 {
+            buf.push_str(&format!("line {i}\r\n"));
+        }
+        // Viewport height is only 10 (smaller than self.rows = 24).
+        buf.scroll_up_with_height(100, 10);
+        let expected_max = buf.total_lines() - 10;
+        assert_eq!(buf.scroll_offset, expected_max);
+
+        // Scrolling down 1 line immediately reduces scroll_offset by 1 instead of stalling.
+        buf.scroll_down_with_height(1, 10);
+        assert_eq!(buf.scroll_offset, expected_max - 1);
     }
 }

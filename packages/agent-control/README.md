@@ -69,8 +69,8 @@ agentcontrold --help
 - **Linux x86_64** (glibc 2.31+)
 - **macOS x86_64** (Intel)
 - **macOS aarch64** (Apple Silicon)
-- **Windows**: Run natively inside [WSL2](https://learn.microsoft.com/en-us/windows/wsl/install) (`npx agentcontroll`)
+- **Windows x86_64** (Native `x86_64-pc-windows-msvc` via `npx agentcontroll` or `install.ps1`, plus WSL2)
 
 ## License
 
-MIT © AgentControll contributors. See [LICENSE](https://github.com/vijaygovindBiju/AgentControll/blob/main/LICENSE) for details.
+MIT © AgentControll contributors. See [LICENSE](https://github.com/JustPirate/AgentControll/blob/main/LICENSE) for details.

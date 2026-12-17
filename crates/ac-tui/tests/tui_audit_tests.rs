@@ -10,8 +10,6 @@
 //! 7. Selection boundary clamping, empty collection safety, and page navigation (PageUp/Down/Home/End)
 //! 8. Modal focus management, Ctrl+C dismissal, and Esc dismissal
 
-use std::path::PathBuf;
-
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::{backend::TestBackend, Terminal};
 use serde_json::json;
@@ -30,7 +28,7 @@ use ac_tui::{
 };
 
 fn create_test_client() -> ApiClient {
-    ApiClient::new(PathBuf::from("/tmp/nonexistent-ac-test.sock"))
+    ApiClient::new(std::env::temp_dir().join("nonexistent-ac-test.sock"))
 }
 
 fn sample_app_with_unicode() -> App {
@@ -82,7 +80,7 @@ fn sample_app_with_unicode() -> App {
         json!({ "details": "Started session 🚀 with UTF-8 data: こんにちは世界" }),
         "system",
     );
-    app.events = vec![e1];
+    app.events = vec![e1].into();
 
     app
 }
@@ -1845,18 +1843,18 @@ fn test_terminal_buffer_decckm_application_cursor_keys() {
 
 #[tokio::test]
 async fn test_session_detail_arrow_keys_forward_to_pty_on_main_screen() {
+    use ac_core::platform::ipc::{split_stream, IpcListener};
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-    use tokio::net::UnixListener;
 
     let tmp = tempfile::tempdir().unwrap();
     let sock = tmp.path().join("test.sock");
-    let listener = UnixListener::bind(&sock).unwrap();
+    let mut listener = IpcListener::bind(&sock).unwrap();
 
     let server = tokio::spawn(async move {
         let mut received = Vec::new();
         for _ in 0..6 {
-            let (stream, _) = listener.accept().await.unwrap();
-            let (reader, mut writer) = stream.into_split();
+            let stream = listener.accept().await.unwrap();
+            let (reader, mut writer) = split_stream(stream);
             let mut lines = BufReader::new(reader).lines();
             if let Some(line) = lines.next_line().await.unwrap() {
                 let v: serde_json::Value = serde_json::from_str(&line).unwrap();
@@ -1917,13 +1915,6 @@ async fn test_session_detail_arrow_keys_forward_to_pty_on_main_screen() {
     let sent = server.await.unwrap();
     assert_eq!(
         sent,
-        vec![
-            "\x1b[A",
-            "\x1b[B",
-            "\x1b[C",
-            "\x1b[D",
-            "\x1bOA",
-            "\x1bOD",
-        ]
+        vec!["\x1b[A", "\x1b[B", "\x1b[C", "\x1b[D", "\x1bOA", "\x1bOD",]
     );
 }

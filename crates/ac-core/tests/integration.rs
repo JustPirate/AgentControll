@@ -562,14 +562,12 @@ async fn test_resume_crashed_session() {
         mgr.resume(session_id.clone()).await.unwrap();
 
         wait_for_event(&mut event_rx, |e| {
-            e.kind == EventKind::SessionRestartAttempted
-                && e.session_id == Some(session_id.clone())
+            e.kind == EventKind::SessionRestartAttempted && e.session_id == Some(session_id.clone())
         })
         .await;
 
         wait_for_event(&mut event_rx, |e| {
-            e.kind == EventKind::SessionRestartSucceeded
-                && e.session_id == Some(session_id.clone())
+            e.kind == EventKind::SessionRestartSucceeded && e.session_id == Some(session_id.clone())
         })
         .await;
 

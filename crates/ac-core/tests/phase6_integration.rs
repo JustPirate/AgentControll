@@ -43,7 +43,10 @@ fn make_account(label: &str, provider: &str, agent_types: Vec<&str>, cap: u8) ->
 fn make_project(name: &str, policy: WorkspacePolicy) -> Project {
     Project::new(
         name.into(),
-        format!("/tmp/ac_test_proj_{name}"),
+        std::env::temp_dir()
+            .join(format!("ac_test_proj_{name}"))
+            .to_string_lossy()
+            .into_owned(),
         Some("mock".into()),
         vec![],
         policy,
@@ -558,11 +561,11 @@ async fn test_ipc_phase6_commands_roundtrip() {
         cmd: &str,
         params: serde_json::Value,
     ) -> ApiResponse {
+        use ac_core::platform::ipc::{split_stream, IpcStream};
         use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-        use tokio::net::UnixStream;
 
-        let stream = UnixStream::connect(socket_path).await.unwrap();
-        let (read_half, mut write_half) = stream.into_split();
+        let stream = IpcStream::connect(socket_path).await.unwrap();
+        let (read_half, mut write_half) = split_stream(stream);
 
         let req = ApiRequest {
             v: 1,
@@ -717,4 +720,42 @@ async fn test_ipc_phase6_commands_roundtrip() {
     .unwrap();
     assert_eq!(successor_sess["predecessor_id"].as_str().unwrap(), sid.0);
     assert_eq!(successor_sess["account_id"].as_str().unwrap(), aid1.0);
+
+    // 6. account.get / account.disable / account.enable resolve unambiguous labels (case-insensitive)
+    let get_by_label = send_ipc(
+        &sock_path,
+        "account.get",
+        serde_json::json!({ "account_id": "IPC-ACCT-2" }),
+    )
+    .await;
+    assert!(
+        get_by_label.ok,
+        "account.get by label failed: {:?}",
+        get_by_label.error
+    );
+    assert_eq!(get_by_label.result.unwrap()["id"].as_str().unwrap(), aid2.0);
+
+    let disable_by_label = send_ipc(
+        &sock_path,
+        "account.disable",
+        serde_json::json!({ "account_id": "ipc-acct-2" }),
+    )
+    .await;
+    assert!(
+        disable_by_label.ok,
+        "account.disable by label failed: {:?}",
+        disable_by_label.error
+    );
+
+    let enable_by_label = send_ipc(
+        &sock_path,
+        "account.enable",
+        serde_json::json!({ "account_id": "IPC-ACCT-2" }),
+    )
+    .await;
+    assert!(
+        enable_by_label.ok,
+        "account.enable by label failed: {:?}",
+        enable_by_label.error
+    );
 }

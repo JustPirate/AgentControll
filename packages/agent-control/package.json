@@ -1,6 +1,6 @@
 {
   "name": "agentcontroll",
-  "version": "1.0.13",
+  "version": "1.1.0",
   "description": "Local-first control plane for coding agents (Antigravity, Claude Code, Codex, Devin CLI)",
   "bin": {
     "agentcontroll": "bin/agentcontroll.js",
@@ -32,12 +32,12 @@
   "license": "MIT",
   "repository": {
     "type": "git",
-    "url": "https://github.com/vijaygovindBiju/AgentControll"
+    "url": "git+https://github.com/JustPirate/AgentControll.git"
   },
   "bugs": {
-    "url": "https://github.com/vijaygovindBiju/AgentControll/issues"
+    "url": "https://github.com/JustPirate/AgentControll/issues"
   },
-  "homepage": "https://github.com/vijaygovindBiju/AgentControll#readme",
+  "homepage": "https://github.com/JustPirate/AgentControll#readme",
   "engines": {
     "node": ">=18.0.0"
   }

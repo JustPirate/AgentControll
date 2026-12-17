@@ -10,12 +10,12 @@ Switch between primary supervisor views using number shortcuts or tab cycles:
 
 | Key | Tab View | Description |
 |:---|:---|:---|
-| **`1`** | **Dashboard** | Unified workspace overview with system telemetry (CPU, RAM, event rate) and active session cards. |
-| **`2`** | **Sessions** | Active and historical agent processes with live terminal previews. |
-| **`3`** | **Accounts** | Connected provider credentials, quota health, concurrency caps, and cooldown timers. |
-| **`4`** | **Activity** | Append-only event stream and audit trail with live filtering and structured detail inspections. |
-| **`5`** | **Agents** | Detected agent binaries (`agy`, `claude`, etc.) and system capabilities. |
-| **`6`** | **Settings** | Configuration browser and runtime settings. |
+| **`1`** | **Dashboard** | Unified workspace overview with system telemetry, active sessions, and quick actions (`g` new session, `a` add account, `e` activity). |
+| **`2`** | **Sessions** | Active and historical agent processes with live terminal previews and lifecycle controls. |
+| **`3`** | **Accounts** | Connected provider credentials (`agy`, `claude`, `pty`), quota health, concurrency caps, and cooldown timers. |
+| **`4`** | **Activity** | Append-only event stream and audit trail with live filtering (`/`, `c`) and structured detail inspections. |
+| **`5`** | **Agents** | Supported agent adapters (`Antigravity`, `Claude Code`, `Generic PTY`), capabilities, and `Enter` to launch. |
+| **`6`** | **Settings** | Configuration browser across 11 sections (General, Accounts, Projects & Workspaces, Agents, Models, Permissions, Authentication, Terminal, Security, Keybindings, About). |
 | **`Tab`** | Next Tab | Cycles forward through tabs. |
 | **`Shift+Tab`** / **`BackTab`** | Previous Tab | Cycles backward through tabs. |
 
@@ -28,25 +28,30 @@ Switch between primary supervisor views using number shortcuts or tab cycles:
 | **`q`** | Exit AgentControll TUI (daemon and child agent sessions continue executing in background). |
 | **`?`** | Open the interactive Help & Keybindings modal. |
 | **`r`** | Force refresh state from the `agentcontrold` supervisor daemon. |
+| **`Shift+P`** | Open **Session Presets** picker (`Enter` to launch immediately, `a` to apply to Start Session form). |
+| **`Ctrl+P`** / **`F1`** | *(In session terminal view)* Open **Command Palette** overlay. |
 | **`Esc`** | Close current modal dialog or cancel active prompt input. |
 
 ---
 
-## 3. Session Controls (`Sessions` Tab)
+## 3. Session Controls (`Sessions` Tab & Terminal View)
 
 | Key | Action |
 |:---|:---|
 | **`↑` / `k`** | Navigate to previous session in the list. |
 | **`↓` / `j`** | Navigate to next session in the list. |
-| **`Enter`** | Attach to the selected session's full-screen virtual terminal. |
-| **`n`** or **`g`** | Open the **New Session** launcher modal. |
+| **`Enter`** / **`t`** | Attach to the selected session's virtual terminal. |
+| **`n`** | Open the **Start Session** form. |
 | **`s`** | Open **Steer Session** prompt to inject instructions into running agent. |
-| **`p`** | **Pause** the running agent process (`SIGSTOP`). |
-| **`r`** / **`c`** | **Resume** a paused agent process (`SIGCONT`). |
-| **`x`** / **`Delete`** | Open confirmation dialog to gracefully stop/terminate the agent session. |
+| **`p`** | **Pause** the running agent process (`SIGSTOP` on Unix). |
+| **`Space`** | **Resume** a paused session or re-run a stopped/crashed session. |
+| **`x`** | Open confirmation dialog to gracefully **stop** the agent session. |
+| **`d`** / **`Delete`** | Open confirmation dialog to **remove** a session. |
 | **`w`** | Open **Switch Account** modal (controlled hand-off with context preservation). |
+| **`Alt+S`** / **`Ctrl+\`** | Toggle side-by-side **Split View** between two sessions. |
+| **`Alt+W`** | Switch focus between left and right split panes. |
 | **`Ctrl+F`** | Toggle full-screen distraction-free terminal mode (hides header/footer for 100% screen edge-to-edge terminal; press again to restore normal layout). |
-| **`Ctrl+]`** / **`Ctrl+Q`** | *(When attached)* Detach from terminal view back to supervisor dashboard. |
+| **`Ctrl+Q`** / **`Ctrl+]`** | *(When attached)* Detach from terminal view back to supervisor dashboard. |
 
 ---
 
@@ -85,9 +90,9 @@ AgentControll's terminal emulator (`crates/ac-tui/src/terminal_buffer.rs`) is de
   - Type any regex or plain text string; matching rows are highlighted with bright high-contrast badges.
   - Cycle matches with **`n`** (next match) and **`N`** (previous match).
   - Press **`Esc`** to exit search mode and restore normal cursor position.
-- **Interactive URL Picker (`o`):**
-  - Press **`o`** to scan the entire terminal scrollback for HTTP/HTTPS web links and OSC 8 hyperlinks.
-  - Use **`↑` / `↓`** to navigate links, **`c`** to copy the URL to clipboard, or **`Enter`** to open directly in the system web browser.
+- **Interactive URL Picker (`Ctrl+O` in terminal / `o` in scrollback mode):**
+  - Scans the entire terminal scrollback for HTTP/HTTPS web links and OSC 8 hyperlinks.
+  - Use **`↑` / `↓`** to navigate links, **`y`** to copy the URL to clipboard, or **`Enter`** to open directly in the system web browser.
 - **Visual Mode (`v`):**
   - Press **`v`** to toggle keyboard-driven visual selection mode.
   - Move selection cursor with arrow keys or vi navigation keys (`h`, `j`, `k`, `l`).
@@ -108,10 +113,9 @@ AgentControll's terminal emulator (`crates/ac-tui/src/terminal_buffer.rs`) is de
 
 | Key | Action |
 |:---|:---|
-| **`a`** | Open **Add Account** wizard (supports browser login, handoff link, and token import). |
-| **`Ctrl+O`** | Launch the native Google OAuth flow for Antigravity (`agy`). |
+| **`a`** | Open **Add Account** wizard (`agy` browser login / login link / token import, or `Ctrl+O` to switch to `claude` / `pty` provider setup). |
 | **`d`** / **`Delete`** | Open confirmation dialog to remove selected account and purge credentials. |
-| **`v`** | Validate credential against provider API endpoints. |
+| **`s`** | Set selected account as default in `settings.json`. |
 
 ---
 

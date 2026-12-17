@@ -79,7 +79,7 @@ fn create_sample_app() -> App {
         json!({ "from": "idle", "to": "working" }),
         "human",
     );
-    app.events = vec![e2, e1];
+    app.events = vec![e2, e1].into();
 
     app
 }
@@ -714,14 +714,14 @@ async fn test_ctrl_f_fullscreen_distraction_free_terminal_toggle() {
     // 1. Initial state: on Sessions tab
     app.set_tab(Tab::Sessions);
     assert_eq!(app.session_detail_id, None);
-    assert_eq!(app.fullscreen_terminal, false);
+    assert!(!app.fullscreen_terminal);
 
     // 2. Press Ctrl+F from Sessions tab: opens selected session directly in fullscreen
     let ctrl_f = KeyEvent::new(KeyCode::Char('f'), KeyModifiers::CONTROL);
     event::handle_key(&mut app, &client, ctrl_f).await.unwrap();
 
     assert!(app.session_detail_id.is_some());
-    assert_eq!(app.fullscreen_terminal, true);
+    assert!(app.fullscreen_terminal);
 
     // 3. Render in full-screen distraction-free mode
     terminal.draw(|f| ui::draw(f, &app)).unwrap();
@@ -737,7 +737,7 @@ async fn test_ctrl_f_fullscreen_distraction_free_terminal_toggle() {
 
     // 4. Press Ctrl+F again while in terminal: restores normal mode with header & footer
     event::handle_key(&mut app, &client, ctrl_f).await.unwrap();
-    assert_eq!(app.fullscreen_terminal, false);
+    assert!(!app.fullscreen_terminal);
 
     terminal.draw(|f| ui::draw(f, &app)).unwrap();
     let normal_buffer = terminal.backend().buffer().clone();
@@ -750,12 +750,12 @@ async fn test_ctrl_f_fullscreen_distraction_free_terminal_toggle() {
 
     // 5. Press Ctrl+F once more: toggles back to full-screen mode
     event::handle_key(&mut app, &client, ctrl_f).await.unwrap();
-    assert_eq!(app.fullscreen_terminal, true);
+    assert!(app.fullscreen_terminal);
 
     // 6. Close session detail (e.g. via Ctrl+Q or app.close_session_detail)
     app.close_session_detail();
     assert_eq!(app.session_detail_id, None);
-    assert_eq!(app.fullscreen_terminal, false);
+    assert!(!app.fullscreen_terminal);
 }
 
 #[tokio::test]

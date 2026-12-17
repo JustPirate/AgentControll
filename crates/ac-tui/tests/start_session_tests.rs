@@ -13,10 +13,10 @@ use ac_core::{
 use ac_tui::{
     app::{AgyAddStep, AgyLoginTask, AgyLoginUpdate, App, Modal},
     client::ApiClient,
-    event::{handle_key, poll_agy_login},
+    event::{handle_key, handle_mouse, poll_agy_login},
     launch::{
-        self, StartSessionForm, FIELD_BUTTONS, FIELD_CONV_ID, FIELD_DIR, FIELD_EXEC_MODE,
-        FIELD_MODEL, FIELD_PERM_MODE,
+        self, StartSessionForm, FIELD_ACCOUNT, FIELD_BUTTONS, FIELD_CONV_ID, FIELD_DIR,
+        FIELD_EXEC_MODE, FIELD_MODEL, FIELD_PERM_MODE, FIELD_PRESET,
     },
     ui,
 };
@@ -659,7 +659,10 @@ async fn test_resume_conversation_id_validation_error() {
     // Press Enter to submit
     keys(&mut app, &client, &[KeyCode::Enter]).await;
 
-    let error = form(&app).error.as_ref().expect("Should have validation error");
+    let error = form(&app)
+        .error
+        .as_ref()
+        .expect("Should have validation error");
     assert!(
         error.contains("Invalid conversation ID"),
         "Expected invalid conversation error, got: {error}"
@@ -693,4 +696,248 @@ async fn test_resume_conversation_id_paste() {
     };
     launch::handle_paste(&mut app, form_box, "  conv-pasted-999 \t\n");
     assert_eq!(form(&app).conversation_input, "conv-pasted-999");
+}
+
+async fn spawn_capture_ipc() -> (
+    tempfile::TempDir,
+    PathBuf,
+    tokio::sync::mpsc::UnboundedReceiver<ac_core::types::ApiRequest>,
+    tokio::task::JoinHandle<()>,
+) {
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+    let dir = tempfile::tempdir().unwrap();
+    let endpoint = dir.path().join("capture.sock");
+    let mut listener = ac_core::platform::ipc::IpcListener::bind(&endpoint).unwrap();
+    let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+    let handle = tokio::spawn(async move {
+        while let Ok(stream) = listener.accept().await {
+            let tx = tx.clone();
+            tokio::spawn(async move {
+                let (read_half, mut write_half) = ac_core::platform::ipc::split_stream(stream);
+                let mut lines = BufReader::new(read_half).lines();
+                while let Ok(Some(line)) = lines.next_line().await {
+                    if let Ok(req) = serde_json::from_str::<ac_core::types::ApiRequest>(&line) {
+                        let resp =
+                            ac_core::types::ApiResponse::err(&req.id, "Captured", "captured");
+                        let _ = tx.send(req);
+                        let mut out = serde_json::to_vec(&resp).unwrap();
+                        out.push(b'\n');
+                        let _ = write_half.write_all(&out).await;
+                    }
+                }
+            });
+        }
+    });
+    (dir, endpoint, rx, handle)
+}
+
+#[tokio::test]
+async fn keyboard_focus_navigation_matches_visual_order() {
+    let t = tree();
+    let (mut app, client, _) = setup(t.path());
+
+    assert_eq!(form(&app).field, FIELD_ACCOUNT);
+    let expected = [
+        FIELD_DIR,
+        FIELD_EXEC_MODE,
+        FIELD_PERM_MODE,
+        FIELD_MODEL,
+        FIELD_CONV_ID,
+        FIELD_PRESET,
+        FIELD_BUTTONS,
+        FIELD_ACCOUNT,
+    ];
+    for &next_field in &expected {
+        keys(&mut app, &client, &[KeyCode::Down]).await;
+        assert_eq!(form(&app).field, next_field);
+    }
+
+    // Resume -> Preset -> Buttons and reverse with Up
+    form_mut(&mut app).field = FIELD_CONV_ID;
+    keys(&mut app, &client, &[KeyCode::Down]).await;
+    assert_eq!(form(&app).field, FIELD_PRESET);
+    keys(&mut app, &client, &[KeyCode::Down]).await;
+    assert_eq!(form(&app).field, FIELD_BUTTONS);
+    keys(&mut app, &client, &[KeyCode::Up]).await;
+    assert_eq!(form(&app).field, FIELD_PRESET);
+    keys(&mut app, &client, &[KeyCode::Up]).await;
+    assert_eq!(form(&app).field, FIELD_CONV_ID);
+}
+
+#[tokio::test]
+async fn claude_sandboxed_preset_succeeds_without_agy_accounts_and_never_sends_agy_id() {
+    let t = tree();
+    let (_ipc_dir, endpoint, mut rx, server) = spawn_capture_ipc().await;
+    let client = ApiClient::new(endpoint);
+    let starters = ac_core::presets::PresetStore::starter_presets();
+    let claude_idx = starters
+        .iter()
+        .position(|p| p.name == "claude-sandboxed")
+        .unwrap();
+
+    // Case 1: Zero accounts at all, applied via PresetPicker 'a'
+    let mut app = App::new();
+    app.presets = starters.clone();
+    app.active_modal = Some(Modal::PresetPicker {
+        selected_index: claude_idx,
+    });
+    keys(&mut app, &client, &[KeyCode::Char('a')]).await;
+    assert!(matches!(app.active_modal, Some(Modal::StartSession(_))));
+    form_mut(&mut app).dir_input = t.path().display().to_string();
+
+    let screen = render(&app);
+    assert!(screen.contains("Claude Code (claude CLI)"), "{screen}");
+    assert!(screen.contains("(auto / none)"), "{screen}");
+    assert!(screen.contains("[sandbox: active]"), "{screen}");
+    assert!(screen.contains("Sandbox: active"), "{screen}");
+
+    form_mut(&mut app).field = FIELD_BUTTONS;
+    form_mut(&mut app).button = 0;
+    keys(&mut app, &client, &[KeyCode::Enter]).await;
+    assert!(app.active_modal.is_none());
+
+    let req = rx.recv().await.expect("expected session.create request");
+    assert_eq!(req.cmd, "session.create");
+    assert_eq!(req.params["agent_type"], "claude");
+    assert_eq!(req.params["preset"], "claude-sandboxed");
+    assert!(
+        req.params["account_id"].is_null(),
+        "expected null account_id, got {:?}",
+        req.params["account_id"]
+    );
+    assert_eq!(req.params["task_description"], "");
+
+    // Case 2: Only an AGY account exists — must still never send the AGY account ID for claude
+    let (mut app2, _, agy_id) = setup(t.path());
+    app2.presets = starters.clone();
+    app2.active_modal = Some(Modal::PresetPicker {
+        selected_index: claude_idx,
+    });
+    keys(&mut app2, &client, &[KeyCode::Char('a')]).await;
+    assert_eq!(form(&app2).preset_agent_type, "claude");
+    form_mut(&mut app2).field = FIELD_BUTTONS;
+    keys(&mut app2, &client, &[KeyCode::Enter]).await;
+
+    let req2 = rx.recv().await.expect("expected second session.create");
+    assert_eq!(req2.params["agent_type"], "claude");
+    assert!(req2.params["account_id"].is_null());
+    assert_ne!(
+        req2.params["account_id"].as_str(),
+        Some(agy_id.0.as_str()),
+        "must never pass an AGY account ID for a claude session"
+    );
+
+    // Case 3: Both AGY and Claude accounts exist, and Claude account is selected in UI
+    let claude_acct = Account::new(
+        "Work Claude".into(),
+        "claude".into(),
+        vec!["claude".into(), "claude-code".into()],
+        "ref:claude:01C".into(),
+        2,
+        vec![],
+    );
+    let claude_id = claude_acct.id.clone();
+    let (mut app3, _, _) = setup(t.path());
+    app3.accounts.push(claude_acct);
+    app3.selected_account = 2; // non-agy account selected in Accounts tab
+    app3.presets = starters;
+    app3.active_modal = Some(Modal::PresetPicker {
+        selected_index: claude_idx,
+    });
+    keys(&mut app3, &client, &[KeyCode::Char('a')]).await;
+    assert!(
+        matches!(app3.active_modal, Some(Modal::StartSession(_))),
+        "PresetPicker 'a' must open StartSessionForm even when selected_account is non-agy"
+    );
+    // Default for claude preset without explicit account is (auto / none) at index 1
+    assert_eq!(form(&app3).account_index, 1);
+    // Cycle account to select Work Claude (index 0)
+    form_mut(&mut app3).field = FIELD_ACCOUNT;
+    keys(&mut app3, &client, &[KeyCode::Left]).await;
+    assert_eq!(form(&app3).account_index, 0);
+    assert!(render(&app3).contains("Work Claude"));
+
+    form_mut(&mut app3).field = FIELD_BUTTONS;
+    keys(&mut app3, &client, &[KeyCode::Enter]).await;
+    let req3 = rx.recv().await.expect("expected third session.create");
+    assert_eq!(req3.params["agent_type"], "claude");
+    assert_eq!(req3.params["account_id"], claude_id.0);
+
+    server.abort();
+}
+
+#[tokio::test]
+async fn preset_launch_does_not_double_prepend_system_instructions() {
+    let t = tree();
+    let (_ipc_dir, endpoint, mut rx, server) = spawn_capture_ipc().await;
+    let client = ApiClient::new(endpoint);
+
+    let mut preset = ac_core::presets::SessionPreset::new("sys-once");
+    preset.agent_type = "claude".into();
+    preset.system_instructions = Some("SYS_RULE: keep edits minimal.".into());
+    preset.default_task = Some("Inspect auth module".into());
+
+    let mut app = App::new();
+    app.presets = vec![preset.clone()];
+    launch::open_start_session_with_preset(&mut app, Some(&preset), 1);
+    form_mut(&mut app).dir_input = t.path().display().to_string();
+
+    // Form stores un-prepended default_task
+    assert_eq!(
+        form(&app).preset_task.as_deref(),
+        Some("Inspect auth module")
+    );
+
+    form_mut(&mut app).field = FIELD_BUTTONS;
+    keys(&mut app, &client, &[KeyCode::Enter]).await;
+
+    let req = rx.recv().await.expect("expected session.create request");
+    assert_eq!(req.params["preset"], "sys-once");
+    assert_eq!(req.params["task_description"], "Inspect auth module");
+
+    // Simulate ipc.rs preset composition on the received payload: must prepend only once.
+    let final_task = preset.compose_task_description(req.params["task_description"].as_str());
+    assert_eq!(
+        final_task,
+        "SYS_RULE: keep edits minimal.\n\nInspect auth module"
+    );
+    assert_eq!(
+        final_task.matches("SYS_RULE: keep edits minimal.").count(),
+        1
+    );
+
+    server.abort();
+}
+
+#[tokio::test]
+async fn command_palette_mouse_scroll_down_clamps_to_item_count() {
+    let t = tree();
+    let (mut app, client, _) = setup(t.path());
+    app.active_modal = Some(Modal::CommandPalette {
+        session_id: Id::from("sess-1"),
+        selected_index: 8,
+    });
+    let scroll_down = crossterm::event::MouseEvent {
+        kind: crossterm::event::MouseEventKind::ScrollDown,
+        column: 10,
+        row: 10,
+        modifiers: KeyModifiers::NONE,
+    };
+    handle_mouse(&mut app, &client, scroll_down).await.unwrap();
+    assert!(matches!(
+        app.active_modal,
+        Some(Modal::CommandPalette {
+            selected_index: 9,
+            ..
+        })
+    ));
+    handle_mouse(&mut app, &client, scroll_down).await.unwrap();
+    assert!(matches!(
+        app.active_modal,
+        Some(Modal::CommandPalette {
+            selected_index: 9,
+            ..
+        })
+    ));
 }

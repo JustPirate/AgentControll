@@ -16,7 +16,7 @@
 
 use anyhow::Result;
 use crossterm::{
-    event::{self, Event, KeyCode, KeyEvent, KeyModifiers},
+    event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers},
     execute,
     terminal::{disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen},
 };
@@ -85,6 +85,30 @@ impl InteractiveSessionState {
     }
 }
 
+struct RawTerminalGuard;
+
+impl RawTerminalGuard {
+    fn enter() -> Result<Self> {
+        enable_raw_mode()?;
+        if let Err(e) = execute!(stdout(), EnterAlternateScreen) {
+            let _ = disable_raw_mode();
+            return Err(e.into());
+        }
+        Ok(Self)
+    }
+}
+
+impl Drop for RawTerminalGuard {
+    fn drop(&mut self) {
+        let _ = disable_raw_mode();
+        let _ = execute!(stdout(), LeaveAlternateScreen, crossterm::cursor::Show);
+    }
+}
+
+fn should_handle_key_event(key: &KeyEvent) -> bool {
+    matches!(key.kind, KeyEventKind::Press | KeyEventKind::Repeat)
+}
+
 /// Attach user to the session in interactive mode.
 pub async fn attach_interactive(
     client: &DaemonClient,
@@ -114,11 +138,12 @@ pub async fn attach_interactive(
         return Ok(());
     }
 
-    // Terminal raw mode
-    enable_raw_mode()?;
-    let mut stdout = stdout();
-    execute!(stdout, EnterAlternateScreen)?;
-    let backend = CrosstermBackend::new(stdout);
+    // Subscribe BEFORE entering raw mode so connection errors never leave the terminal broken.
+    let mut rx = client.subscribe_events(Some(session_id.clone())).await?;
+
+    // RAII guard ensures raw mode and alternate screen are always restored on early return/panic.
+    let _terminal_guard = RawTerminalGuard::enter()?;
+    let backend = CrosstermBackend::new(stdout());
     let mut terminal = Terminal::new(backend)?;
 
     let mut state = InteractiveSessionState::new(
@@ -127,15 +152,10 @@ pub async fn attach_interactive(
         agent_type.clone(),
     );
 
-    // Subscribe to event stream
-    let mut rx = client.subscribe_events(Some(session_id.clone())).await?;
-
     let res = run_event_loop(&mut terminal, client, &mut state, &mut rx).await;
 
-    // Restore terminal
-    let _ = disable_raw_mode();
-    let _ = execute!(terminal.backend_mut(), LeaveAlternateScreen);
-    let _ = terminal.show_cursor();
+    drop(terminal);
+    drop(_terminal_guard);
 
     println!("\nDetached from Antigravity session {}.", state.session_id);
     println!("The agent session continues running under Agent Control supervision.\n");
@@ -149,6 +169,7 @@ async fn run_event_loop<B: ratatui::backend::Backend>(
     state: &mut InteractiveSessionState,
     rx: &mut mpsc::Receiver<AgentEvent>,
 ) -> Result<()> {
+    let mut stream_open = true;
     loop {
         terminal.draw(|f| render_ui(f, state))?;
 
@@ -158,26 +179,40 @@ async fn run_event_loop<B: ratatui::backend::Backend>(
 
         tokio::select! {
             // Receive background events
-            Some(event) = rx.recv() => {
-                if event.session_id.as_ref() == Some(&state.session_id) {
-                    match event.kind {
-                        EventKind::AgentOutputReceived => {
-                            if let Some(text) = event.payload.get("text").and_then(|t| t.as_str()) {
-                                state.append_output(text);
-                            }
-                        }
-                        EventKind::StateChanged => {
-                            if let Some(to_str) = event.payload.get("to").and_then(|t| t.as_str()) {
-                                if let Ok(s) = serde_json::from_value::<SessionState>(serde_json::Value::String(to_str.to_string())) {
-                                    state.state = s;
+            maybe_event = async {
+                if stream_open {
+                    rx.recv().await
+                } else {
+                    std::future::pending().await
+                }
+            } => {
+                match maybe_event {
+                    Some(event) => {
+                        if event.session_id.as_ref() == Some(&state.session_id) {
+                            match event.kind {
+                                EventKind::AgentOutputReceived => {
+                                    if let Some(text) = event.payload.get("text").and_then(|t| t.as_str()) {
+                                        state.append_output(text);
+                                    }
                                 }
+                                EventKind::StateChanged => {
+                                    if let Some(to_str) = event.payload.get("to").and_then(|t| t.as_str()) {
+                                        if let Ok(s) = serde_json::from_value::<SessionState>(serde_json::Value::String(to_str.to_string())) {
+                                            state.state = s;
+                                        }
+                                    }
+                                }
+                                EventKind::SessionStopped => {
+                                    state.state = SessionState::Stopped;
+                                    state.status_message = Some("Session stopped.".into());
+                                }
+                                _ => {}
                             }
                         }
-                        EventKind::SessionStopped => {
-                            state.state = SessionState::Stopped;
-                            state.status_message = Some("Session stopped.".into());
-                        }
-                        _ => {}
+                    }
+                    None => {
+                        stream_open = false;
+                        state.status_message = Some("Disconnected from daemon event stream.".into());
                     }
                 }
             }
@@ -186,7 +221,9 @@ async fn run_event_loop<B: ratatui::backend::Backend>(
             _ = tokio::time::sleep(Duration::from_millis(50)) => {
                 while event::poll(Duration::from_millis(0))? {
                     if let Event::Key(key) = event::read()? {
-                        handle_key_event(client, state, key, rx).await?;
+                        if should_handle_key_event(&key) {
+                            handle_key_event(client, state, key, rx).await?;
+                        }
                     }
                 }
             }
@@ -214,7 +251,8 @@ async fn handle_key_event(
                     if !input.trim().is_empty() {
                         match client.steer_session(&state.session_id, &input).await {
                             Ok(()) => {
-                                state.status_message = Some(format!("Instruction sent to agent."));
+                                state.status_message =
+                                    Some("Instruction sent to agent.".to_string());
                             }
                             Err(e) => {
                                 state.status_message = Some(format!("Failed to steer: {e}"));
@@ -246,9 +284,7 @@ async fn handle_key_event(
                             state.modal = None;
                         }
                         KeyCode::Up => {
-                            if selected_index > 0 {
-                                selected_index -= 1;
-                            }
+                            selected_index = selected_index.saturating_sub(1);
                             state.modal = Some(InteractiveModal::SwitchAccount {
                                 options,
                                 selected_index,
@@ -739,4 +775,24 @@ fn centered_rect(percent_x: u16, percent_y: u16, r: Rect) -> Rect {
             Constraint::Percentage((100 - percent_x) / 2),
         ])
         .split(popup_layout[1])[1]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn key_event_filter_ignores_release_events() {
+        let mut press = KeyEvent::new(KeyCode::Char('a'), KeyModifiers::NONE);
+        press.kind = KeyEventKind::Press;
+        assert!(should_handle_key_event(&press));
+
+        let mut repeat = KeyEvent::new(KeyCode::Char('a'), KeyModifiers::NONE);
+        repeat.kind = KeyEventKind::Repeat;
+        assert!(should_handle_key_event(&repeat));
+
+        let mut release = KeyEvent::new(KeyCode::Char('a'), KeyModifiers::NONE);
+        release.kind = KeyEventKind::Release;
+        assert!(!should_handle_key_event(&release));
+    }
 }

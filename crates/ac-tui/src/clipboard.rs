@@ -6,12 +6,16 @@
 
 use std::io::Write;
 
+#[cfg(not(target_os = "windows"))]
 const TOOLS: [(&str, &[&str]); 4] = [
     ("wl-copy", &[]),
     ("xclip", &["-selection", "clipboard"]),
     ("xsel", &["--clipboard", "--input"]),
     ("pbcopy", &[]),
 ];
+
+#[cfg(target_os = "windows")]
+const TOOLS: [(&str, &[&str]); 1] = [("clip.exe", &[])];
 
 /// Encode raw bytes into standard base64 string.
 pub fn base64(data: &[u8]) -> String {
@@ -61,12 +65,19 @@ pub fn copy(text: &str) -> bool {
     })
 }
 
+#[cfg(not(target_os = "windows"))]
 const PASTE_TOOLS: [(&str, &[&str]); 4] = [
     ("wl-paste", &["--no-newline"]),
     ("xclip", &["-selection", "clipboard", "-out"]),
     ("xsel", &["--clipboard", "--output"]),
     ("pbpaste", &[]),
 ];
+
+#[cfg(target_os = "windows")]
+const PASTE_TOOLS: [(&str, &[&str]); 1] = [(
+    "powershell.exe",
+    &["-NoProfile", "-Command", "Get-Clipboard"],
+)];
 
 /// Paste text from the clipboard using available system tools.
 pub fn paste() -> Option<String> {

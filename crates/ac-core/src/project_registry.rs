@@ -26,10 +26,7 @@ pub struct ProjectStore {
 
 impl ProjectStore {
     pub fn open(path: &Path) -> Result<Self> {
-        if let Some(p) = path.parent() {
-            std::fs::create_dir_all(p)?;
-        }
-        let conn = Connection::open(path)?;
+        let conn = crate::open_sqlite_connection(path)?;
         let s = Self { conn };
         s.init_schema()?;
         Ok(s)
@@ -111,9 +108,11 @@ impl ProjectStore {
         Ok(())
     }
 
-    pub fn delete_project(&self, id: &Id) -> Result<()> {
-        self.conn
-            .execute("DELETE FROM projects WHERE id=?1", params![id.0])?;
+    pub fn delete_project(&mut self, id: &Id) -> Result<()> {
+        let tx = self.conn.unchecked_transaction()?;
+        tx.execute("DELETE FROM workspaces WHERE project_id=?1", params![id.0])?;
+        tx.execute("DELETE FROM projects WHERE id=?1", params![id.0])?;
+        tx.commit()?;
         Ok(())
     }
 
@@ -340,6 +339,7 @@ impl ProjectRegistry {
             bail!("Cannot remove project {} with active sessions", id);
         }
         self.store.delete_project(id)?;
+        self.workspaces.retain(|_, w| &w.project_id != id);
         self.projects.remove(&id.0);
         info!("Project removed: {}", id);
         Ok(())
@@ -390,13 +390,17 @@ impl ProjectRegistry {
                 Ok(ws_id)
             }
             WorkspacePolicy::WorktreePerSession => {
+                if session_id.0.trim().is_empty() {
+                    anyhow::bail!("Session ID cannot be empty when resolving a worktree workspace");
+                }
+                let short: String = session_id.0.chars().take(8).collect();
                 let path = format!("{}/.worktrees/{}", project.repo_path, session_id.0);
                 let ws = Workspace {
                     id: Id::new(),
                     project_id: project_id.clone(),
                     kind: WorkspaceKind::Worktree,
                     path,
-                    branch: Some(format!("session/{}", &session_id.0[..8])),
+                    branch: Some(format!("session/{short}")),
                     session_id: Some(session_id.clone()),
                     created_at: Utc::now(),
                     reclaimed_at: None,
@@ -453,6 +457,11 @@ pub struct ProjectRegistryHandle(pub Arc<Mutex<ProjectRegistry>>);
 impl ProjectRegistryHandle {
     pub fn new(reg: ProjectRegistry) -> Self {
         Self(Arc::new(Mutex::new(reg)))
+    }
+
+    /// Acquire the inner mutex, recovering if a prior holder panicked.
+    pub fn lock(&self) -> std::sync::MutexGuard<'_, ProjectRegistry> {
+        crate::lock_or_recover(&self.0, "ProjectRegistry")
     }
 }
 
@@ -589,5 +598,64 @@ mod tests {
             assert!(reg.get(&pid).is_some());
             assert_eq!(reg.workspaces_for(&pid).len(), 1);
         }
+    }
+
+    #[test]
+    fn handle_lock_recovers_after_poison() {
+        let handle = ProjectRegistryHandle::new(registry());
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _g = handle.0.lock().unwrap();
+            panic!("simulated project registry panic");
+        }));
+        assert!(handle.lock().list().is_empty());
+    }
+
+    #[test]
+    fn resolve_workspace_handles_short_utf8_and_empty_session_ids() {
+        let mut reg = registry();
+        let pid = reg
+            .register(make_project("wt", WorkspacePolicy::WorktreePerSession))
+            .unwrap();
+
+        let short_ws_id = reg.resolve_workspace(&pid, &Id::from("abc")).unwrap();
+        assert_eq!(
+            reg.get_workspace(&short_ws_id).unwrap().branch.as_deref(),
+            Some("session/abc")
+        );
+
+        let utf8_ws_id = reg.resolve_workspace(&pid, &Id::from("éééééé")).unwrap();
+        assert_eq!(
+            reg.get_workspace(&utf8_ws_id).unwrap().branch.as_deref(),
+            Some("session/éééééé")
+        );
+
+        assert!(reg.resolve_workspace(&pid, &Id::from("")).is_err());
+    }
+
+    #[test]
+    fn remove_project_cleans_up_associated_workspaces_in_memory_and_sqlite() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("projects_rm.db");
+        let pid;
+        let ws_id;
+        {
+            let store = ProjectStore::open(&db).unwrap();
+            let mut reg = ProjectRegistry::new(store).unwrap();
+            pid = reg
+                .register(make_project("clean", WorkspacePolicy::WorktreePerSession))
+                .unwrap();
+            let sid = Id::from("sess-done");
+            ws_id = reg.resolve_workspace(&pid, &sid).unwrap();
+            reg.reclaim_workspace(&ws_id).unwrap();
+
+            reg.remove(&pid).unwrap();
+            assert!(reg.get(&pid).is_none());
+            assert!(reg.get_workspace(&ws_id).is_none());
+            assert!(reg.workspaces_for(&pid).is_empty());
+        }
+        let store2 = ProjectStore::open(&db).unwrap();
+        let reg2 = ProjectRegistry::new(store2).unwrap();
+        assert!(reg2.workspaces_for(&pid).is_empty());
+        assert!(reg2.store.load_all_workspaces().unwrap().is_empty());
     }
 }

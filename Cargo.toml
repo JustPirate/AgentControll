@@ -7,18 +7,18 @@ members = [
 ]
 
 [workspace.package]
-version = "1.0.13"
+version = "1.1.0"
 edition = "2021"
 authors = ["AgentControll contributors"]
 license = "MIT"
 description = "Local-first control plane for coding agents (Antigravity, Claude Code, Codex, Devin CLI)"
-repository = "https://github.com/vijaygovindBiju/AgentControll"
-homepage = "https://github.com/vijaygovindBiju/AgentControll"
+repository = "https://github.com/JustPirate/AgentControll"
+homepage = "https://github.com/JustPirate/AgentControll"
 readme = "README.md"
 keywords = ["coding-agent", "antigravity", "claude-code", "terminal", "tui"]
 categories = ["command-line-utilities", "development-tools"]
 [workspace.lints.clippy]
-all = { level = "allow", priority = -1 }
+all = { level = "warn", priority = -1 }
 
 [workspace.dependencies]
 # Async runtime

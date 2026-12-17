@@ -1,7 +1,7 @@
 //! App state and business logic for the TUI.
 
 use std::{
-    collections::HashMap,
+    collections::{HashMap, VecDeque},
     time::{Duration, Instant},
 };
 
@@ -318,7 +318,22 @@ pub enum Modal {
         action_label: String,
         current_key: String,
     },
+    PresetPicker {
+        selected_index: usize,
+    },
 }
+
+/// Supported workspace policies in `Modal::RegisterProject` as `(api_value, display_label)`.
+pub const REGISTER_PROJECT_POLICIES: [(&str, &str); 2] = [
+    (
+        "worktree_per_session",
+        "worktree_per_session (isolated git worktree)",
+    ),
+    ("shared", "shared (direct repository directory)"),
+];
+
+/// Models per account id, as reported by `agy models` (`None` = loading).
+pub type AccountModelsMap = HashMap<String, Option<Result<Vec<(String, String)>, String>>>;
 
 #[derive(Debug, Clone)]
 pub struct App {
@@ -344,8 +359,10 @@ pub struct App {
     pub projects: Vec<Project>,
     pub selected_project: usize,
 
-    pub events: Vec<AgentEvent>,
+    pub events: VecDeque<AgentEvent>,
     pub selected_event: usize,
+
+    pub presets: Vec<ac_core::presets::SessionPreset>,
 
     // Live session transcripts (session_id -> lines of transcript)
     pub session_transcripts: HashMap<String, Vec<String>>,
@@ -394,7 +411,7 @@ pub struct App {
     /// Results of background launch-form work (directory listings, models).
     pub launch_jobs: std::sync::Arc<std::sync::Mutex<Vec<crate::launch::JobResult>>>,
     /// Models per account id, as reported by `agy models` (None = loading).
-    pub agy_models: HashMap<String, Option<Result<Vec<(String, String)>, String>>>,
+    pub agy_models: AccountModelsMap,
 
     // Settings state & persistence
     pub user_settings: ac_core::settings::UserSettings,
@@ -415,6 +432,7 @@ pub struct App {
 pub struct MouseSelectionState {
     pub is_dragging: bool,
     pub drag_pos: Option<(u16, u16)>,
+    pub target_session_id: Option<String>,
     pub last_autoscroll_time: Option<Instant>,
     pub last_click_time: Option<Instant>,
     pub last_click_pos: (u16, u16),
@@ -443,8 +461,9 @@ impl App {
             selected_account: 0,
             projects: Vec::new(),
             selected_project: 0,
-            events: Vec::new(),
+            events: VecDeque::new(),
             selected_event: 0,
+            presets: ac_core::presets::PresetStore::starter_presets(),
             session_transcripts: HashMap::new(),
             session_terminal_buffers: HashMap::new(),
             session_prompt_histories: HashMap::new(),
@@ -537,11 +556,7 @@ impl App {
         }
         let any = !notifications.is_empty();
         for (session_id, notif) in notifications {
-            let prefix = if session_id.len() >= 8 {
-                &session_id[..8]
-            } else {
-                &session_id
-            };
+            let prefix: String = session_id.chars().take(8).collect();
             let text = match notif.title {
                 Some(title) => format!("[{prefix}] {title}: {}", notif.body),
                 None => format!("[{prefix}] Notification: {}", notif.body),
@@ -1035,18 +1050,29 @@ impl App {
         self.session_transcripts.remove(session_id);
         self.session_prompt_histories.remove(session_id);
         self.session_prompt_buffers.remove(session_id);
-        if let Some(detail_id) = &self.session_detail_id {
-            if detail_id.0 == session_id {
+        self.session_completion_dismissed.remove(session_id);
+        if self
+            .session_detail_id
+            .as_ref()
+            .is_some_and(|d| d.0 == session_id)
+        {
+            if let Some(promoted) = self.split_session_id.take() {
+                if promoted.0 != session_id {
+                    self.session_detail_id = Some(promoted);
+                } else {
+                    self.session_detail_id = None;
+                }
+            } else {
                 self.session_detail_id = None;
-                self.split_session_id = None;
-                self.split_focus_right = false;
             }
-        }
-        if let Some(split_id) = &self.split_session_id {
-            if split_id.0 == session_id {
-                self.split_session_id = None;
-                self.split_focus_right = false;
-            }
+            self.split_focus_right = false;
+        } else if self
+            .split_session_id
+            .as_ref()
+            .is_some_and(|s| s.0 == session_id)
+        {
+            self.split_session_id = None;
+            self.split_focus_right = false;
         }
         self.clamp_selections();
     }
@@ -1381,28 +1407,51 @@ impl App {
             });
         }
 
-        // Prepend event to events list
-        self.events.insert(0, event);
-        if self.events.len() > 1000 {
-            self.events.truncate(1000);
+        // Prepend newest event to events deque in O(1), deduplicating by non-zero seq
+        if event.seq > 0 && self.events.iter().any(|e| e.seq == event.seq) {
+            return;
+        }
+        self.events.push_front(event);
+        while self.events.len() > 1000 {
+            self.events.pop_back();
         }
     }
 
+    fn detail_viewport_height(&self) -> Option<usize> {
+        let (_, rows) = crossterm::terminal::size().ok()?;
+        let area = ratatui::layout::Rect::new(0, 0, 80, rows.max(1));
+        let (_, _, term_area, _, _) =
+            crate::views::session_detail::detail_vertical_layout(self.fullscreen_terminal, area);
+        Some(term_area.height as usize)
+    }
+
     pub fn scroll_session_terminal_up(&mut self, session_id: &str, delta: usize) {
+        let vh = self.detail_viewport_height();
         if let Some(buf) = self.session_terminal_buffers.get_mut(session_id) {
-            buf.scroll_up(delta);
+            match vh {
+                Some(h) => buf.scroll_up_with_height(delta, h),
+                None => buf.scroll_up(delta),
+            }
         }
     }
 
     pub fn scroll_session_terminal_down(&mut self, session_id: &str, delta: usize) {
+        let vh = self.detail_viewport_height();
         if let Some(buf) = self.session_terminal_buffers.get_mut(session_id) {
-            buf.scroll_down(delta);
+            match vh {
+                Some(h) => buf.scroll_down_with_height(delta, h),
+                None => buf.scroll_down(delta),
+            }
         }
     }
 
     pub fn scroll_session_terminal_top(&mut self, session_id: &str) {
+        let vh = self.detail_viewport_height();
         if let Some(buf) = self.session_terminal_buffers.get_mut(session_id) {
-            buf.scroll_to_top();
+            match vh {
+                Some(h) => buf.scroll_to_top_with_height(h),
+                None => buf.scroll_to_top(),
+            }
         }
     }
 
@@ -1425,10 +1474,104 @@ impl App {
         }
     }
 
+    /// Resize a single session's terminal buffer to exact `(rows, cols)` dimensions.
+    pub fn resize_session_terminal(&mut self, session_id: &str, rows: u16, cols: u16) {
+        if let Some(buf) = self.session_terminal_buffers.get_mut(session_id) {
+            buf.resize(rows as usize, cols as usize);
+        }
+    }
+
     /// Whether the session's program currently owns the alternate screen.
     pub fn session_in_alt_screen(&self, session_id: &str) -> bool {
         self.session_terminal_buffers
             .get(session_id)
             .is_some_and(|b| b.in_alt_screen())
+    }
+}
+
+/// Truncate `s` from the left to fit `max_chars` characters, prepending `ellipsis` when truncated.
+pub(crate) fn truncate_chars_start(s: &str, max_chars: usize, ellipsis: &str) -> String {
+    let total = s.chars().count();
+    if total <= max_chars {
+        return s.to_string();
+    }
+    let ellipsis_chars = ellipsis.chars().count();
+    let keep = max_chars.saturating_sub(ellipsis_chars);
+    let tail: String = s.chars().skip(total - keep).collect();
+    format!("{ellipsis}{tail}")
+}
+
+/// Truncate `s` from the right to fit `max_chars` characters, appending `ellipsis` when truncated.
+pub(crate) fn truncate_chars_end(s: &str, max_chars: usize, ellipsis: &str) -> String {
+    if s.chars().count() <= max_chars {
+        return s.to_string();
+    }
+    let ellipsis_chars = ellipsis.chars().count();
+    let keep = max_chars.saturating_sub(ellipsis_chars);
+    let head: String = s.chars().take(keep).collect();
+    format!("{head}{ellipsis}")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn utf8_truncation_helpers_handle_multibyte_boundaries() {
+        let cwd = "/home/user/projects/日本語テストディレクトリ/sub_🦀_folder";
+        let truncated_cwd = truncate_chars_start(cwd, 30, "…");
+        assert!(truncated_cwd.starts_with('…'));
+        assert_eq!(truncated_cwd.chars().count(), 30);
+
+        let url = "https://example.com/path/ééééé/🦀🦀🦀🦀🦀/end";
+        let truncated_url = truncate_chars_end(url, 32, "...");
+        assert!(truncated_url.ends_with("..."));
+        assert_eq!(truncated_url.chars().count(), 32);
+
+        // Drain terminal notification with multi-byte session ID spanning byte 8.
+        let mut app = App::new();
+        let multibyte_id = "abcd🦀efgh".to_string();
+        let mut buf = TerminalBuffer::new(50);
+        buf.push_str("\x1b]9;done\x07");
+        app.session_terminal_buffers.insert(multibyte_id, buf);
+        assert!(app.drain_terminal_notifications());
+        let (status, _, _) = app.status_message.unwrap();
+        assert!(status.starts_with("[abcd🦀efg]"));
+    }
+
+    #[test]
+    fn remove_session_promotes_split_pane_and_clears_completion_dismissed() {
+        let mut app = App::new();
+        let s1 = Id::from("sess-left");
+        let s2 = Id::from("sess-right");
+        app.session_detail_id = Some(s1.clone());
+        app.split_session_id = Some(s2.clone());
+        app.split_focus_right = true;
+        app.session_completion_dismissed
+            .insert("sess-left".into(), true);
+
+        app.remove_session("sess-left");
+        assert_eq!(app.session_detail_id, Some(s2));
+        assert_eq!(app.split_session_id, None);
+        assert!(!app.split_focus_right);
+        assert!(!app.session_completion_dismissed.contains_key("sess-left"));
+    }
+
+    #[test]
+    fn apply_event_prepends_newest_first_in_vecdeque_and_deduplicates_seq() {
+        let mut app = App::new();
+        let mut e1 = AgentEvent::new(EventKind::DaemonStarted, None, serde_json::json!({}), "sys");
+        e1.seq = 10;
+        let mut e2 = AgentEvent::new(EventKind::DaemonStarted, None, serde_json::json!({}), "sys");
+        e2.seq = 11;
+
+        app.apply_event(e1.clone());
+        app.apply_event(e2);
+        // Duplicate seq must be ignored
+        app.apply_event(e1);
+
+        assert_eq!(app.events.len(), 2);
+        assert_eq!(app.events[0].seq, 11);
+        assert_eq!(app.events[1].seq, 10);
     }
 }

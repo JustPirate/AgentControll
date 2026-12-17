@@ -7,7 +7,7 @@
 //! On open, the store verifies that sequence numbers are gapless.
 
 use anyhow::{bail, Context, Result};
-use rusqlite::{params, Connection};
+use rusqlite::{params, Connection, OpenFlags};
 use std::path::Path;
 
 use crate::types::{AgentEvent, EventKind, Id};
@@ -32,19 +32,30 @@ pub struct EventStore {
 impl EventStore {
     /// Open (or create) the event store at the given path.
     pub fn open(path: &Path) -> Result<Self> {
-        // Create parent directory if it doesn't exist
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)
-                .with_context(|| format!("creating db directory: {}", parent.display()))?;
-        }
-
-        let conn = Connection::open(path)
-            .with_context(|| format!("opening sqlite db: {}", path.display()))?;
+        let conn = crate::open_sqlite_connection(path)?;
 
         let store = Self { conn };
         store.init_schema()?;
         store.verify_sequence_integrity()?;
         Ok(store)
+    }
+
+    /// Open an existing event store for verification without pre-aborting on sequence gaps.
+    pub fn open_for_verification(path: &Path) -> Result<Self> {
+        Self::open_read_only(path)
+    }
+
+    /// Open an existing event store in strict read-only mode (for inspection / replay).
+    /// Does not create parent directories, write schema DDL, or mutate the database.
+    pub fn open_read_only(path: &Path) -> Result<Self> {
+        let conn = Connection::open_with_flags(
+            path,
+            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )
+        .with_context(|| format!("opening sqlite db read-only: {}", path.display()))?;
+        conn.busy_timeout(std::time::Duration::from_secs(5))
+            .context("setting sqlite busy_timeout")?;
+        Ok(Self { conn })
     }
 
     /// Open an in-memory event store (for tests).
@@ -128,11 +139,11 @@ impl EventStore {
         let total_events: i64 = self
             .conn
             .query_row("SELECT COUNT(*) FROM events", [], |r| r.get(0))
-            .unwrap_or(0);
+            .context("counting events during integrity verification")?;
         let max_seq: Option<i64> = self
             .conn
             .query_row("SELECT MAX(seq) FROM events", [], |r| r.get(0))
-            .unwrap_or(None);
+            .context("querying max sequence during integrity verification")?;
         let gap_count: i64 = self
             .conn
             .query_row(
@@ -143,15 +154,18 @@ impl EventStore {
                 [],
                 |row| row.get(0),
             )
-            .unwrap_or(0);
-        let schema_ver_str: String = self
-            .conn
-            .query_row(
-                "SELECT value FROM schema_meta WHERE key = 'version'",
-                [],
-                |r| r.get(0),
-            )
-            .unwrap_or_else(|_| "1".to_string());
+            .context("checking sequence gaps during integrity verification")?;
+        let schema_ver_str: String = match self.conn.query_row(
+            "SELECT value FROM schema_meta WHERE key = 'version'",
+            [],
+            |r| r.get(0),
+        ) {
+            Ok(v) => v,
+            Err(rusqlite::Error::QueryReturnedNoRows) => "1".to_string(),
+            Err(e) => {
+                return Err(e).context("reading schema version during integrity verification")
+            }
+        };
         let schema_version = schema_ver_str.parse().unwrap_or(1);
 
         Ok(IntegrityReport {
@@ -239,6 +253,9 @@ impl EventStore {
         session_id: Option<&Id>,
         limit: Option<u64>,
     ) -> Result<Vec<AgentEvent>> {
+        let Ok(since_seq_i64) = i64::try_from(since_seq) else {
+            return Ok(Vec::new());
+        };
         let limit_clause = limit.map(|l| format!("LIMIT {l}")).unwrap_or_default();
 
         let rows = if let Some(sid) = session_id {
@@ -248,7 +265,7 @@ impl EventStore {
             );
             let mut stmt = self.conn.prepare(&sql).context("preparing query")?;
             let rows = stmt
-                .query_map(params![since_seq as i64, sid.0], row_to_event)
+                .query_map(params![since_seq_i64, sid.0], row_to_event)
                 .context("querying events")?
                 .collect::<Result<Vec<_>, _>>()
                 .context("collecting events")?;
@@ -260,7 +277,7 @@ impl EventStore {
             );
             let mut stmt = self.conn.prepare(&sql).context("preparing query")?;
             let rows = stmt
-                .query_map(params![since_seq as i64], row_to_event)
+                .query_map(params![since_seq_i64], row_to_event)
                 .context("querying events")?
                 .collect::<Result<Vec<_>, _>>()
                 .context("collecting events")?;
@@ -270,14 +287,52 @@ impl EventStore {
         Ok(rows)
     }
 
+    /// Return the latest `limit` events in descending sequence order (newest-first).
+    pub fn query_latest(&self, session_id: Option<&Id>, limit: u64) -> Result<Vec<AgentEvent>> {
+        let limit_i64 = i64::try_from(limit).unwrap_or(i64::MAX);
+        let rows = if let Some(sid) = session_id {
+            let mut stmt = self
+                .conn
+                .prepare(
+                    "SELECT seq, event_id, version, kind, session_id, payload, triggered_by, timestamp \
+                     FROM events WHERE session_id = ?1 ORDER BY seq DESC LIMIT ?2",
+                )
+                .context("preparing query_latest")?;
+            let rows = stmt
+                .query_map(params![sid.0, limit_i64], row_to_event)
+                .context("querying latest events")?
+                .collect::<Result<Vec<_>, _>>()
+                .context("collecting latest events")?;
+            rows
+        } else {
+            let mut stmt = self
+                .conn
+                .prepare(
+                    "SELECT seq, event_id, version, kind, session_id, payload, triggered_by, timestamp \
+                     FROM events ORDER BY seq DESC LIMIT ?1",
+                )
+                .context("preparing query_latest")?;
+            let rows = stmt
+                .query_map(params![limit_i64], row_to_event)
+                .context("querying latest events")?
+                .collect::<Result<Vec<_>, _>>()
+                .context("collecting latest events")?;
+            rows
+        };
+        Ok(rows)
+    }
+
     /// Return a single event by sequence number.
     pub fn get_by_seq(&self, seq: u64) -> Result<Option<AgentEvent>> {
+        let Ok(seq_i64) = i64::try_from(seq) else {
+            return Ok(None);
+        };
         let mut stmt = self.conn.prepare(
             "SELECT seq, event_id, version, kind, session_id, payload, triggered_by, timestamp \
              FROM events WHERE seq = ?1",
         )?;
         let mut rows = stmt
-            .query_map(params![seq as i64], row_to_event)
+            .query_map(params![seq_i64], row_to_event)
             .context("querying event by seq")?;
         match rows.next() {
             Some(r) => Ok(Some(r?)),
@@ -332,7 +387,7 @@ fn row_to_event(row: &rusqlite::Row<'_>) -> rusqlite::Result<AgentEvent> {
     let timestamp_str: String = row.get(7)?;
 
     let kind: EventKind = serde_json::from_value(serde_json::Value::String(kind_str.clone()))
-        .unwrap_or_else(|_| EventKind::DaemonStarted); // fallback for unknown kinds during migration
+        .unwrap_or(EventKind::DaemonStarted); // fallback for unknown kinds during migration
 
     let payload: serde_json::Value =
         serde_json::from_str(&payload_str).unwrap_or(serde_json::Value::Null);
@@ -456,5 +511,67 @@ mod tests {
         let store = EventStore::open(&db_path).unwrap();
         let events = store.query(0, None, None).unwrap();
         assert_eq!(events.len(), 1);
+
+        // Read-only open works and rejects writes
+        let mut ro = EventStore::open_read_only(&db_path).unwrap();
+        assert_eq!(ro.max_seq().unwrap(), 1);
+        let mut e2 = make_event(EventKind::SessionStarted, Some(Id::from("s1")));
+        assert!(ro.append(&mut e2).is_err());
+    }
+
+    #[test]
+    fn seq_above_i64_max_does_not_wrap_negative() {
+        let mut store = EventStore::open_in_memory().unwrap();
+        let sid = Id::from("s1");
+        let mut e = make_event(EventKind::SessionCreated, Some(sid.clone()));
+        store.append(&mut e).unwrap();
+
+        let above_max = (i64::MAX as u64) + 1;
+        assert!(store.query(above_max, None, None).unwrap().is_empty());
+        assert!(store.query(u64::MAX, Some(&sid), None).unwrap().is_empty());
+        assert!(store.get_by_seq(above_max).unwrap().is_none());
+        assert!(store.get_by_seq(u64::MAX).unwrap().is_none());
+    }
+
+    #[test]
+    fn open_for_verification_reports_sequence_gap() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("gapped.db");
+        {
+            let mut store = EventStore::open(&db_path).unwrap();
+            for i in 1..=3 {
+                let mut e = make_event(EventKind::SessionCreated, Some(Id::from(format!("s{i}"))));
+                store.append(&mut e).unwrap();
+            }
+            store
+                .conn
+                .execute("DELETE FROM events WHERE seq = 2", [])
+                .unwrap();
+        }
+        assert!(EventStore::open(&db_path).is_err());
+        let ver = EventStore::open_for_verification(&db_path).unwrap();
+        let report = ver.verify_integrity().unwrap();
+        assert!(!report.is_valid);
+        assert_eq!(report.gap_count, 1);
+    }
+
+    #[test]
+    fn verify_integrity_errors_when_events_table_missing() {
+        let store = EventStore::open_in_memory().unwrap();
+        store.conn.execute_batch("DROP TABLE events;").unwrap();
+        assert!(store.verify_integrity().is_err());
+    }
+
+    #[test]
+    fn query_latest_returns_newest_events_descending() {
+        let mut store = EventStore::open_in_memory().unwrap();
+        for _ in 0..5 {
+            let mut e = make_event(EventKind::SessionCreated, Some(Id::from("s1")));
+            store.append(&mut e).unwrap();
+        }
+        let latest = store.query_latest(None, 2).unwrap();
+        assert_eq!(latest.len(), 2);
+        assert_eq!(latest[0].seq, 5);
+        assert_eq!(latest[1].seq, 4);
     }
 }

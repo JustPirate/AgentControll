@@ -28,23 +28,114 @@ use ac_core::{
     types::{AgentEvent, EventKind},
 };
 
-#[tokio::main]
-async fn main() -> Result<()> {
-    // ── 1. Configuration ──────────────────────────────────────────────────
-    let config_path = std::env::var("AC_CONFIG")
-        .map(PathBuf::from)
-        .unwrap_or_else(|_| {
-            std::env::var("XDG_CONFIG_HOME")
-                .map(PathBuf::from)
-                .unwrap_or_else(|_| {
-                    PathBuf::from(std::env::var("HOME").unwrap_or_else(|_| "/tmp".into()))
-                        .join(".config")
-                })
-                .join("agentcontrol")
-                .join("config.toml")
-        });
+struct DaemonCliArgs {
+    config: Option<PathBuf>,
+    socket: Option<PathBuf>,
+}
 
-    let cfg = Config::load_or_default(&config_path);
+fn print_help() {
+    println!(
+        "AgentControll background supervisor daemon\n\n\
+         Usage: agentcontrold [OPTIONS]\n\n\
+         Options:\n\
+         \x20 -c, --config <PATH>  Path to configuration TOML file [env: AC_CONFIG]\n\
+         \x20 -s, --socket <PATH>  Override IPC socket / named pipe endpoint path\n\
+         \x20 -h, --help           Print help\n\
+         \x20 -V, --version        Print version"
+    );
+}
+
+fn parse_cli_args() -> std::result::Result<Option<DaemonCliArgs>, String> {
+    let mut args = std::env::args_os().skip(1);
+    let mut parsed = DaemonCliArgs {
+        config: None,
+        socket: None,
+    };
+    while let Some(arg) = args.next() {
+        let s = arg.to_string_lossy();
+        match s.as_ref() {
+            "-h" | "--help" => {
+                print_help();
+                return Ok(None);
+            }
+            "-V" | "--version" => {
+                println!("agentcontrold {}", env!("CARGO_PKG_VERSION"));
+                return Ok(None);
+            }
+            "-c" | "--config" => {
+                let val = args
+                    .next()
+                    .ok_or_else(|| format!("missing value for option '{s}'"))?;
+                if val.is_empty() {
+                    return Err(format!("empty value for option '{s}'"));
+                }
+                parsed.config = Some(PathBuf::from(val));
+            }
+            "-s" | "--socket" => {
+                let val = args
+                    .next()
+                    .ok_or_else(|| format!("missing value for option '{s}'"))?;
+                if val.is_empty() {
+                    return Err(format!("empty value for option '{s}'"));
+                }
+                parsed.socket = Some(PathBuf::from(val));
+            }
+            _ if s.starts_with("--config=") => {
+                let val = &s["--config=".len()..];
+                if val.is_empty() {
+                    return Err("empty value for option '--config'".into());
+                }
+                parsed.config = Some(PathBuf::from(val));
+            }
+            _ if s.starts_with("--socket=") => {
+                let val = &s["--socket=".len()..];
+                if val.is_empty() {
+                    return Err("empty value for option '--socket'".into());
+                }
+                parsed.socket = Some(PathBuf::from(val));
+            }
+            _ => {
+                return Err(format!("unexpected argument '{s}' (try '--help')"));
+            }
+        }
+    }
+    Ok(Some(parsed))
+}
+
+fn main() -> Result<()> {
+    if let Some(code) = ac_core::sandbox::maybe_run_internal_landlock_exec() {
+        std::process::exit(code);
+    }
+    let cli = match parse_cli_args() {
+        Ok(Some(args)) => args,
+        Ok(None) => return Ok(()),
+        Err(msg) => {
+            eprintln!("error: {msg}");
+            std::process::exit(2);
+        }
+    };
+    tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()?
+        .block_on(async_main(cli))
+}
+
+async fn async_main(cli: DaemonCliArgs) -> Result<()> {
+    // ── 1. Configuration ──────────────────────────────────────────────────
+    let config_path = cli
+        .config
+        .or_else(|| {
+            std::env::var("AC_CONFIG")
+                .ok()
+                .filter(|s| !s.trim().is_empty())
+                .map(PathBuf::from)
+        })
+        .unwrap_or_else(|| ac_core::platform::paths::config_dir().join("config.toml"));
+
+    let mut cfg = Config::load_if_exists(&config_path)?;
+    if let Some(sock) = cli.socket {
+        cfg.socket_path = sock;
+    }
 
     // ── 2. Tracing ────────────────────────────────────────────────────────
     tracing_subscriber::fmt()
@@ -104,7 +195,8 @@ async fn main() -> Result<()> {
     let (event_tx, _) = broadcast::channel::<AgentEvent>(1024);
     let (cmd_tx, cmd_rx) = mpsc::channel(256);
 
-    let adapter_factory = Box::new(CompositeAdapterFactory::new());
+    let adapter_factory =
+        Box::new(CompositeAdapterFactory::new().with_sandbox_policy(cfg.sandbox.clone()));
 
     let mut manager = SessionManager::new(
         store,
@@ -119,58 +211,69 @@ async fn main() -> Result<()> {
 
     manager.recover_from_store()?;
     let mgr_handle = SessionManagerHandle::new(cmd_tx);
-    tokio::spawn(async move { manager.run().await });
+    let mut mgr_task = Some(tokio::spawn(async move { manager.run().await }));
+
+    // ── 6b. Notification dispatcher (independent background subscriber) ────
+    let notification_dispatcher = std::sync::Arc::new(
+        ac_core::notifications::NotificationDispatcher::new(cfg.notifications.clone()),
+    );
+    let notif_rx = event_tx.subscribe();
+    let mut notif_handle = Some(tokio::spawn(async move {
+        notification_dispatcher.run(notif_rx).await
+    }));
 
     // ── 7. IPC server ─────────────────────────────────────────────────────
     let server = IpcServer::bind(&cfg.socket_path, mgr_handle.clone(), event_tx.clone())
         .context("binding IPC socket")?
         .with_account_manager(acct_handle.clone())
         .with_project_registry(proj_handle.clone())
-        .with_interaction_hub(hub_handle.clone());
+        .with_interaction_hub(hub_handle.clone())
+        .with_notifications(cfg.notifications.clone());
 
-    let ipc_handle = tokio::spawn(async move { server.run().await });
+    let mut ipc_handle = Some(tokio::spawn(async move { server.run().await }));
 
-    // ── 8. WebSocket server (Phase 7 / ADR-009) ───────────────────────────
-    let ws_handle = if cfg.ws_enabled {
-        let token_registry = ac_core::ws::TokenRegistry::new();
+    // ── 8. Shared TokenRegistry for WebSocket & Web Companion ──────────────
+    let token_registry = if cfg.ws_enabled || cfg.web_enabled {
+        let registry = ac_core::ws::TokenRegistry::new();
         if let Ok(env_token) = std::env::var("AC_WS_TOKEN") {
-            token_registry.insert(env_token, ac_core::types::TokenScope::Admin);
+            let trimmed = env_token.trim();
+            if !trimmed.is_empty() {
+                registry.insert(trimmed, ac_core::types::TokenScope::Admin);
+            }
         }
         if let Some(ref path) = cfg.ws_auth_token_path {
             if path.exists() {
                 if let Ok(content) = std::fs::read_to_string(path) {
-                    for line in content.lines() {
-                        let line = line.trim();
-                        if line.is_empty() || line.starts_with('#') {
-                            continue;
-                        }
-                        if let Some((tok, scope_str)) = line.split_once(':') {
-                            let scope = match scope_str.trim().to_lowercase().as_str() {
-                                "read" => ac_core::types::TokenScope::Read,
-                                "write" => ac_core::types::TokenScope::Write,
-                                _ => ac_core::types::TokenScope::Admin,
-                            };
-                            token_registry.insert(tok.trim(), scope);
-                        } else {
-                            token_registry.insert(line, ac_core::types::TokenScope::Admin);
-                        }
-                    }
+                    registry.load_token_file_str(&content);
                 }
             }
         }
+        Some(registry)
+    } else {
+        None
+    };
 
+    // ── 8a. WebSocket server (Phase 7 / ADR-009) ──────────────────────────
+    let mut ws_handle = if cfg.ws_enabled {
+        let registry = token_registry.clone().unwrap_or_default();
+        if registry.is_empty() {
+            warn!(
+                "WebSocket Control API enabled with no auth tokens configured (set AC_WS_TOKEN or ws_auth_token_path); unauthenticated WebSocket RPCs will be rejected"
+            );
+        }
         let ws_server = ac_core::ws::WsServer::bind(
             &cfg.ws_bind_addr,
-            mgr_handle,
+            mgr_handle.clone(),
             event_tx.clone(),
-            token_registry,
+            registry,
         )
         .await
         .map(|server| {
             server
-                .with_account_manager(acct_handle)
-                .with_project_registry(proj_handle)
-                .with_interaction_hub(hub_handle)
+                .with_account_manager(acct_handle.clone())
+                .with_project_registry(proj_handle.clone())
+                .with_interaction_hub(hub_handle.clone())
+                .with_notifications(cfg.notifications.clone())
         });
 
         match ws_server {
@@ -194,31 +297,164 @@ async fn main() -> Result<()> {
         None
     };
 
+    // ── 8b. Localhost Web Companion (v2.0.0 F3) ───────────────────────────
+    let mut web_handle = if cfg.web_enabled {
+        let registry = token_registry.clone().unwrap_or_default();
+        let web_server = ac_core::web::WebCompanionServer::bind(
+            &cfg.web_bind_addr,
+            mgr_handle.clone(),
+            event_tx.clone(),
+            registry,
+        )
+        .await
+        .map(|server| {
+            server
+                .with_account_manager(acct_handle.clone())
+                .with_project_registry(proj_handle.clone())
+                .with_interaction_hub(hub_handle.clone())
+                .with_notifications(cfg.notifications.clone())
+                .with_ws_bind_addr(cfg.ws_bind_addr.clone())
+        });
+
+        match web_server {
+            Ok(web_server) => {
+                let handle = tokio::spawn(async move { web_server.run().await });
+                info!("Web Companion listening on http://{}", cfg.web_bind_addr);
+                Some(handle)
+            }
+            Err(e) => {
+                warn!(
+                    "Web Companion unavailable at http://{}: {e}; continuing without web UI",
+                    cfg.web_bind_addr
+                );
+                None
+            }
+        }
+    } else {
+        None
+    };
+
     info!("Daemon ready. Listening on {}", cfg.socket_path.display());
 
-    // ── 9. Shutdown signal ────────────────────────────────────────────────
-    wait_for_shutdown_signal().await;
+    // ── 9. Monitor critical tasks & shutdown signal ──────────────────────
+    let shutdown_fut = wait_for_shutdown_signal();
+    tokio::pin!(shutdown_fut);
+    let mut fatal_err: Option<anyhow::Error> = None;
+
+    loop {
+        tokio::select! {
+            _ = &mut shutdown_fut => {
+                break;
+            }
+            res = async {
+                match mgr_task.as_mut() {
+                    Some(h) => h.await,
+                    None => std::future::pending().await,
+                }
+            } => {
+                mgr_task = None;
+                let msg = match res {
+                    Ok(()) => "SessionManager task exited unexpectedly".to_string(),
+                    Err(e) => format!("SessionManager task panicked or was cancelled: {e}"),
+                };
+                tracing::error!("{msg}");
+                fatal_err = Some(anyhow::anyhow!(msg));
+                break;
+            }
+            res = async {
+                match ipc_handle.as_mut() {
+                    Some(h) => h.await,
+                    None => std::future::pending().await,
+                }
+            } => {
+                ipc_handle = None;
+                let msg = match res {
+                    Ok(()) => "IPC server task exited unexpectedly".to_string(),
+                    Err(e) => format!("IPC server task panicked or was cancelled: {e}"),
+                };
+                tracing::error!("{msg}");
+                fatal_err = Some(anyhow::anyhow!(msg));
+                break;
+            }
+            res = async {
+                match notif_handle.as_mut() {
+                    Some(h) => h.await,
+                    None => std::future::pending().await,
+                }
+            } => {
+                notif_handle = None;
+                warn!("Notification dispatcher exited unexpectedly: {res:?}");
+            }
+            res = async {
+                match ws_handle.as_mut() {
+                    Some(h) => h.await,
+                    None => std::future::pending().await,
+                }
+            } => {
+                ws_handle = None;
+                warn!("WebSocket server exited unexpectedly: {res:?}");
+            }
+            res = async {
+                match web_handle.as_mut() {
+                    Some(h) => h.await,
+                    None => std::future::pending().await,
+                }
+            } => {
+                web_handle = None;
+                warn!("Web Companion server exited unexpectedly: {res:?}");
+            }
+        }
+    }
 
     // ── 10. Cleanup ───────────────────────────────────────────────────────
-    ipc_handle.abort();
-    let _ = ipc_handle.await;
+    if let Some(handle) = ipc_handle {
+        handle.abort();
+        let _ = handle.await;
+    }
 
     if let Some(handle) = ws_handle {
         handle.abort();
         let _ = handle.await;
     }
 
-    if cfg.socket_path.exists() {
-        if let Err(e) = std::fs::remove_file(&cfg.socket_path) {
-            if e.kind() != std::io::ErrorKind::NotFound {
-                warn!(
-                    "Failed to remove IPC socket {}: {e}",
-                    cfg.socket_path.display()
-                );
-            }
-        } else {
-            info!("Removed IPC socket {}", cfg.socket_path.display());
+    if let Some(handle) = web_handle {
+        handle.abort();
+        let _ = handle.await;
+    }
+
+    if let Some(handle) = mgr_task {
+        if tokio::time::timeout(std::time::Duration::from_secs(10), mgr_handle.shutdown())
+            .await
+            .is_err()
+        {
+            warn!("Timed out waiting for SessionManager graceful shutdown");
+            handle.abort();
+            let _ = handle.await;
+        } else if tokio::time::timeout(std::time::Duration::from_secs(2), handle)
+            .await
+            .is_err()
+        {
+            warn!("SessionManager task did not exit within grace period");
         }
+    }
+    drop(mgr_handle);
+
+    if let Some(handle) = notif_handle {
+        handle.abort();
+        let _ = handle.await;
+    }
+
+    match ac_core::platform::ipc::cleanup_ipc_endpoint(&cfg.socket_path) {
+        Ok(true) => info!("Removed IPC socket {}", cfg.socket_path.display()),
+        Ok(false) => {}
+        Err(e) => warn!(
+            "Failed to remove IPC socket {}: {e}",
+            cfg.socket_path.display()
+        ),
+    }
+
+    if let Some(err) = fatal_err {
+        return Err(err);
     }
 
     info!("agentcontrold stopped");

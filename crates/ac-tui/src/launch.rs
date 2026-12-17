@@ -24,8 +24,9 @@ pub const FIELD_EXEC_MODE: usize = 2;
 pub const FIELD_PERM_MODE: usize = 3;
 pub const FIELD_MODEL: usize = 4;
 pub const FIELD_CONV_ID: usize = 5;
-pub const FIELD_BUTTONS: usize = 6;
-pub const FIELDS_COUNT: usize = 7;
+pub const FIELD_PRESET: usize = 6;
+pub const FIELD_BUTTONS: usize = 7;
+pub const FIELDS_COUNT: usize = 8;
 
 /// Open completion popup for the working-directory field.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -74,6 +75,12 @@ pub struct StartSessionForm {
     pub error: Option<String>,
     pub cwd: PathBuf,
     pub home: PathBuf,
+    /// Selected preset index (0 = none, 1..=N = `app.presets[i-1]`).
+    pub preset_index: usize,
+    pub preset_name: Option<String>,
+    pub preset_agent_type: String,
+    pub preset_sandbox: Option<ac_core::sandbox::SandboxPolicy>,
+    pub preset_task: Option<String>,
 }
 
 impl StartSessionForm {
@@ -113,7 +120,83 @@ impl StartSessionForm {
             error: None,
             cwd,
             home,
+            preset_index: 0,
+            preset_name: None,
+            preset_agent_type: "agy".to_string(),
+            preset_sandbox: None,
+            preset_task: None,
         }
+    }
+
+    /// Apply a `SessionPreset` (or clear it when `None`) into the form fields.
+    pub fn apply_preset(
+        &mut self,
+        app: &App,
+        preset: Option<&ac_core::presets::SessionPreset>,
+        preset_index: usize,
+    ) {
+        self.preset_index = preset_index;
+        let prev_agent = self.preset_agent_type.clone();
+        let Some(p) = preset else {
+            self.preset_name = None;
+            self.preset_agent_type = "agy".to_string();
+            self.preset_sandbox = None;
+            self.preset_task = None;
+            self.model_index = 0;
+            if !is_agy_agent(&prev_agent) || self.account_index >= agy_accounts(app).len() {
+                self.account_index = 0;
+            }
+            self.error = None;
+            return;
+        };
+        self.preset_name = Some(p.name.clone());
+        self.preset_agent_type = p.agent_type.clone();
+        self.preset_sandbox = p.sandbox.clone();
+        // Store only the un-prepended default_task; ipc.rs prepends
+        // `system_instructions` once when `preset` is passed.
+        self.preset_task = p.default_task.clone();
+        self.exec_mode_index = self
+            .exec_modes
+            .iter()
+            .position(|m| *m == p.execution_mode)
+            .unwrap_or(0);
+        self.perm_mode_index = self
+            .perm_modes
+            .iter()
+            .position(|m| *m == p.permission_mode)
+            .unwrap_or(0);
+        self.model_index = 0;
+        if let Some(ref wd) = p.working_dir {
+            let resolved = resolve_dir_input(wd, &self.cwd, &self.home);
+            if resolved.is_dir() {
+                self.dir_input = abbreviate_home(&resolved, &self.home);
+                if !self.dir_input.ends_with('/') {
+                    self.dir_input.push('/');
+                }
+            }
+        }
+        let compat = compatible_accounts(app, &p.agent_type);
+        if let Some(ref acct_ref) = p.account {
+            if let Some(idx) = compat
+                .iter()
+                .position(|a| a.label.eq_ignore_ascii_case(acct_ref) || a.id.0 == *acct_ref)
+            {
+                self.account_index = idx;
+            } else {
+                self.account_index = if is_agy_agent(&p.agent_type) {
+                    0
+                } else {
+                    compat.len()
+                };
+            }
+        } else if is_agy_agent(&p.agent_type) {
+            if !is_agy_agent(&prev_agent) || self.account_index >= compat.len() {
+                self.account_index = 0;
+            }
+        } else {
+            self.account_index = compat.len();
+        }
+        self.error = None;
     }
 
     pub fn exec_mode(&self) -> AgyExecutionMode {
@@ -149,12 +232,60 @@ pub enum JobResult {
     },
 }
 
+pub fn is_agy_agent(agent_type: &str) -> bool {
+    matches!(
+        agent_type.trim().to_ascii_lowercase().as_str(),
+        "agy" | "antigravity"
+    )
+}
+
+pub fn is_claude_agent(agent_type: &str) -> bool {
+    matches!(
+        agent_type.trim().to_ascii_lowercase().as_str(),
+        "claude" | "claude-code"
+    )
+}
+
+pub fn is_shell_agent(agent_type: &str) -> bool {
+    matches!(
+        agent_type.trim().to_ascii_lowercase().as_str(),
+        "shell" | "pty" | "generic-pty" | "bash" | "zsh"
+    )
+}
+
 pub fn is_agy(a: &Account) -> bool {
-    matches!(a.provider.as_str(), "agy" | "antigravity")
+    matches!(
+        a.provider.trim().to_ascii_lowercase().as_str(),
+        "agy" | "antigravity"
+    )
+}
+
+pub fn is_account_compatible(agent_type: &str, account: &Account) -> bool {
+    if is_agy_agent(agent_type) {
+        is_agy(account)
+    } else if is_claude_agent(agent_type) {
+        ac_core::claude_auth::is_claude_provider(&account.provider)
+    } else if is_shell_agent(agent_type) {
+        false
+    } else {
+        let needle = agent_type.trim();
+        account.provider.eq_ignore_ascii_case(needle)
+            || account
+                .agent_types
+                .iter()
+                .any(|t| t.eq_ignore_ascii_case(needle))
+    }
 }
 
 pub fn agy_accounts(app: &App) -> Vec<&Account> {
     app.accounts.iter().filter(|a| is_agy(a)).collect()
+}
+
+pub fn compatible_accounts<'a>(app: &'a App, agent_type: &str) -> Vec<&'a Account> {
+    app.accounts
+        .iter()
+        .filter(|a| is_account_compatible(agent_type, a))
+        .collect()
 }
 
 pub fn abbreviate_home(p: &Path, home: &Path) -> String {
@@ -246,7 +377,6 @@ pub fn request_models(app: &mut App, account: &Account) {
     });
 }
 
-#[cfg(unix)]
 fn list_models(
     account_id: &ac_core::types::Id,
     cred_ref: &str,
@@ -254,21 +384,16 @@ fn list_models(
     ac_core::agy_launch::list_models(account_id, cred_ref, std::time::Duration::from_secs(6))
 }
 
-#[cfg(not(unix))]
-fn list_models(
-    _: &ac_core::types::Id,
-    _: &str,
-) -> Result<Vec<ac_core::agy_launch::AgyModel>, String> {
-    Err("model listing is only supported on Unix".into())
-}
-
-/// Model choices for the selected account: `(model id, label)`, first = agy default.
+/// Model choices for the selected account: `(model id, label)`, first = agent default.
 pub fn model_options(
     app: &App,
     form: &StartSessionForm,
 ) -> (Vec<(Option<String>, String)>, Option<String>) {
+    if !is_agy_agent(&form.preset_agent_type) {
+        return (vec![(None, "Default (agent setting)".to_string())], None);
+    }
     let mut opts = vec![(None, "Default (agy setting)".to_string())];
-    let status = match agy_accounts(app)
+    let status = match compatible_accounts(app, &form.preset_agent_type)
         .get(form.account_index)
         .and_then(|a| app.agy_models.get(&a.id.0))
     {
@@ -287,24 +412,8 @@ pub fn model_options(
     (opts, status)
 }
 
-/// Open the start-session form. Accounts of other providers keep the
-/// existing generic launcher.
-pub fn open_new_session(app: &mut App) {
-    if app
-        .accounts
-        .get(app.selected_account)
-        .is_some_and(|a| !is_agy(a))
-    {
-        app.active_modal = Some(Modal::NewSession {
-            account_index: app.selected_account,
-            session_name: String::new(),
-            active_field: 0,
-        });
-        return;
-    }
-    let home = std::env::var("HOME")
-        .map(PathBuf::from)
-        .unwrap_or_else(|_| PathBuf::from("/"));
+fn build_start_session_form(app: &App) -> StartSessionForm {
+    let home = ac_core::platform::paths::home_dir();
     let cwd = std::env::current_dir().unwrap_or_else(|_| home.clone());
     let mut form = StartSessionForm::new(
         cwd,
@@ -319,7 +428,7 @@ pub fn open_new_session(app: &mut App) {
     form.account_index = if let Some(sid) = selected_id {
         agy_accounts(app)
             .iter()
-            .position(|a| &a.id == &sid)
+            .position(|a| a.id == sid)
             .unwrap_or(0)
     } else if let Some(ref default_acc) = app.user_settings.default_account {
         // Fallback to persisted default if no account is selected
@@ -358,16 +467,78 @@ pub fn open_new_session(app: &mut App) {
         .position(|m| *m == app.user_settings.default_permission_mode)
         .unwrap_or(0);
 
+    form
+}
+
+/// Open the start-session form pre-selected for `agent_type` (`"agy"`, `"claude"`, `"pty"`, etc.).
+pub fn open_start_session_with_agent(app: &mut App, agent_type: &str) {
+    let mut form = build_start_session_form(app);
+    form.preset_agent_type = agent_type.to_string();
+    let compat = compatible_accounts(app, agent_type);
+    let selected_id = app.accounts.get(app.selected_account).map(|a| a.id.clone());
+    form.account_index = if let Some(sid) = selected_id {
+        compat
+            .iter()
+            .position(|a| a.id == sid)
+            .or_else(|| {
+                app.user_settings.default_account.as_ref().and_then(|def| {
+                    compat
+                        .iter()
+                        .position(|a| &a.label == def || &a.id.0 == def)
+                })
+            })
+            .unwrap_or(0)
+    } else if let Some(ref default_acc) = app.user_settings.default_account {
+        compat
+            .iter()
+            .position(|a| &a.label == default_acc || &a.id.0 == default_acc)
+            .unwrap_or(0)
+    } else {
+        0
+    };
+    open_form(app, Box::new(form));
+}
+
+/// Open the start-session form with an optional preset applied, regardless of
+/// which account is currently selected in the Accounts tab.
+pub fn open_start_session_with_preset(
+    app: &mut App,
+    preset: Option<&ac_core::presets::SessionPreset>,
+    preset_index: usize,
+) {
+    let mut form = build_start_session_form(app);
+    form.apply_preset(app, preset, preset_index);
+    open_form(app, Box::new(form));
+}
+
+/// Open the start-session form. Accounts of other providers keep the
+/// existing generic launcher.
+pub fn open_new_session(app: &mut App) {
+    if app
+        .accounts
+        .get(app.selected_account)
+        .is_some_and(|a| !is_agy(a))
+    {
+        app.active_modal = Some(Modal::NewSession {
+            account_index: app.selected_account,
+            session_name: String::new(),
+            active_field: 0,
+        });
+        return;
+    }
+    let form = build_start_session_form(app);
     open_form(app, Box::new(form));
 }
 
 /// Show the form (again), refreshing the model list for its account.
 pub fn open_form(app: &mut App, form: Box<StartSessionForm>) {
-    if let Some(a) = agy_accounts(app)
-        .get(form.account_index)
-        .map(|a| (*a).clone())
-    {
-        request_models(app, &a);
+    if is_agy_agent(&form.preset_agent_type) {
+        if let Some(a) = compatible_accounts(app, &form.preset_agent_type)
+            .get(form.account_index)
+            .map(|a| (*a).clone())
+        {
+            request_models(app, &a);
+        }
     }
     app.active_modal = Some(Modal::StartSession(form));
 }
@@ -562,7 +733,7 @@ pub async fn handle_key(
         }
     }
 
-    let n_accounts = agy_accounts(app).len();
+    let n_accounts = compatible_accounts(app, &form.preset_agent_type).len();
     let (models, _) = model_options(app, &form);
     if key
         .modifiers
@@ -600,11 +771,13 @@ pub async fn handle_key(
                     form.account_index = cycle(form.account_index, n_accounts + 1, fwd);
                     form.model_index = 0;
                     form.error = None;
-                    if let Some(a) = agy_accounts(app)
-                        .get(form.account_index)
-                        .map(|a| (*a).clone())
-                    {
-                        request_models(app, &a);
+                    if is_agy_agent(&form.preset_agent_type) {
+                        if let Some(a) = compatible_accounts(app, &form.preset_agent_type)
+                            .get(form.account_index)
+                            .map(|a| (*a).clone())
+                        {
+                            request_models(app, &a);
+                        }
                     }
                 }
                 FIELD_EXEC_MODE => {
@@ -614,6 +787,24 @@ pub async fn handle_key(
                     form.perm_mode_index = cycle(form.perm_mode_index, form.perm_modes.len(), fwd)
                 }
                 FIELD_MODEL => form.model_index = cycle(form.model_index, models.len(), fwd),
+                FIELD_PRESET => {
+                    let n_presets = app.presets.len();
+                    let next = cycle(form.preset_index, n_presets + 1, fwd);
+                    let picked = if next == 0 {
+                        None
+                    } else {
+                        app.presets.get(next - 1).cloned()
+                    };
+                    form.apply_preset(app, picked.as_ref(), next);
+                    if is_agy_agent(&form.preset_agent_type) {
+                        if let Some(a) = compatible_accounts(app, &form.preset_agent_type)
+                            .get(form.account_index)
+                            .map(|a| (*a).clone())
+                        {
+                            request_models(app, &a);
+                        }
+                    }
+                }
                 FIELD_BUTTONS => form.button = 1 - form.button,
                 _ => {}
             }
@@ -643,7 +834,9 @@ pub async fn handle_key(
             form.error = None;
         }
         KeyCode::Enter => match form.field {
-            FIELD_ACCOUNT if form.account_index >= n_accounts => {
+            FIELD_ACCOUNT
+                if is_agy_agent(&form.preset_agent_type) && form.account_index >= n_accounts =>
+            {
                 app.resume_start_session = Some(form);
                 crate::event::open_agy_add_account(app);
                 return;
@@ -675,14 +868,13 @@ fn validate_conversation_id(form: &StartSessionForm) -> Result<(), String> {
 }
 
 async fn try_start(app: &mut App, client: &ApiClient, mut form: Box<StartSessionForm>) {
-    form.error = if form.account_index >= agy_accounts(app).len() {
+    let n_accounts = compatible_accounts(app, &form.preset_agent_type).len();
+    form.error = if is_agy_agent(&form.preset_agent_type) && form.account_index >= n_accounts {
         Some("Select an Antigravity account (or add one first).".into())
     } else if let Err(e) = validate_dir(&form) {
         Some(e)
-    } else if let Err(e) = validate_conversation_id(&form) {
-        Some(e)
     } else {
-        None
+        validate_conversation_id(&form).err()
     };
     if form.error.is_none() && form.perm_mode().is_dangerous() {
         form.confirm_dangerous = Some(0); // Default to Cancel (0)
@@ -719,31 +911,58 @@ pub fn launch_options(app: &App, form: &StartSessionForm) -> Result<AgyLaunchOpt
         working_dir: Some(dir.display().to_string()),
         conversation_id,
         source_account_id: None,
+        sandbox_policy: form.preset_sandbox.clone(),
         initial_rows,
         initial_cols,
     })
 }
 
 async fn launch(app: &mut App, client: &ApiClient, mut form: Box<StartSessionForm>) {
-    let account = agy_accounts(app)
+    let account = compatible_accounts(app, &form.preset_agent_type)
         .get(form.account_index)
         .map(|a| a.id.clone());
-    let (Some(account), Ok(opts)) = (account, launch_options(app, &form)) else {
+    if is_agy_agent(&form.preset_agent_type) && account.is_none() {
+        form.confirm_dangerous = None;
+        form.error = Some("The selected account or directory is no longer valid.".into());
+        app.active_modal = Some(Modal::StartSession(form));
+        return;
+    }
+    let Ok(opts) = launch_options(app, &form) else {
         form.confirm_dangerous = None;
         form.error = Some("The selected account or directory is no longer valid.".into());
         app.active_modal = Some(Modal::StartSession(form));
         return;
     };
+    let preset_name = form.preset_name.clone();
+    let agent_type = form.preset_agent_type.clone();
     app.active_modal = None;
-    crate::event::launch_session_and_open(
-        app,
-        client,
-        "[interactive] session",
-        "agy",
-        Some(&account),
-        Some(&opts),
-    )
-    .await;
+    if let Some(ref pname) = preset_name {
+        let task_desc = form.preset_task.clone().unwrap_or_default();
+        crate::event::launch_session_with_preset_and_open(
+            app,
+            client,
+            &task_desc,
+            Some(&agent_type),
+            account.as_ref(),
+            Some(&opts),
+            Some(pname.as_str()),
+        )
+        .await;
+    } else {
+        let task_desc = form
+            .preset_task
+            .clone()
+            .unwrap_or_else(|| "[interactive] session".to_string());
+        crate::event::launch_session_and_open(
+            app,
+            client,
+            &task_desc,
+            &agent_type,
+            account.as_ref(),
+            Some(&opts),
+        )
+        .await;
+    }
 }
 
 /// Handle paste into the start-session form.
@@ -758,4 +977,62 @@ pub fn handle_paste(app: &mut App, mut form: Box<StartSessionForm>, text: &str) 
         form.error = None;
     }
     app.active_modal = Some(Modal::StartSession(form));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn preset_field_cycles_and_applies_settings() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = App::new();
+        app.accounts.push(Account::new(
+            "Work AGY".into(),
+            "agy".into(),
+            vec!["agy".into()],
+            "ref:agy:1".into(),
+            2,
+            vec![],
+        ));
+        let mut custom = ac_core::presets::SessionPreset::new("custom-plan");
+        custom.agent_type = "agy".into();
+        custom.account = Some("Work AGY".into());
+        custom.working_dir = Some(dir.path().to_string_lossy().into_owned());
+        custom.execution_mode = AgyExecutionMode::Plan;
+        custom.permission_mode = AgyPermissionMode::Normal;
+        custom.sandbox = Some(ac_core::sandbox::SandboxPolicy {
+            enabled: true,
+            ..Default::default()
+        });
+        custom.system_instructions = Some("Be concise.".into());
+        custom.default_task = Some("Plan refactor".into());
+        app.presets = vec![custom];
+
+        let mut form = StartSessionForm::new(
+            dir.path().to_path_buf(),
+            dir.path().to_path_buf(),
+            AgyExecutionMode::ALL.to_vec(),
+            AgyPermissionMode::ALL.to_vec(),
+        );
+        form.field = FIELD_PRESET;
+        let client = ApiClient::new(dir.path().join("unused.sock"));
+        handle_key(
+            &mut app,
+            &client,
+            Box::new(form),
+            KeyEvent::new(KeyCode::Right, crossterm::event::KeyModifiers::NONE),
+        )
+        .await;
+
+        let Some(Modal::StartSession(ref updated)) = app.active_modal else {
+            panic!("expected StartSession modal");
+        };
+        assert_eq!(updated.preset_name.as_deref(), Some("custom-plan"));
+        assert_eq!(updated.exec_mode(), AgyExecutionMode::Plan);
+        assert!(updated.preset_sandbox.as_ref().unwrap().enabled);
+        assert_eq!(updated.preset_task.as_deref(), Some("Plan refactor"));
+        let opts = launch_options(&app, updated).unwrap();
+        assert!(opts.sandbox_policy.as_ref().unwrap().enabled);
+    }
 }

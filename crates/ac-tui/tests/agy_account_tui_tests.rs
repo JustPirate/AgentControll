@@ -2,6 +2,38 @@
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::{backend::TestBackend, Terminal};
+use std::ffi::OsString;
+use tokio::sync::{Mutex, MutexGuard};
+
+static ENV_LOCK: Mutex<()> = Mutex::const_new(());
+
+struct EnvGuard<'a> {
+    _lock: MutexGuard<'a, ()>,
+    key: &'static str,
+    prev: Option<OsString>,
+}
+
+impl<'a> EnvGuard<'a> {
+    async fn set(key: &'static str, val: &std::path::Path) -> Self {
+        let lock = ENV_LOCK.lock().await;
+        let prev = std::env::var_os(key);
+        std::env::set_var(key, val);
+        Self {
+            _lock: lock,
+            key,
+            prev,
+        }
+    }
+}
+
+impl Drop for EnvGuard<'_> {
+    fn drop(&mut self) {
+        match &self.prev {
+            Some(v) => std::env::set_var(self.key, v),
+            None => std::env::remove_var(self.key),
+        }
+    }
+}
 
 use ac_core::types::{Account, AgentSession, Id, SessionState};
 use ac_tui::{
@@ -117,7 +149,7 @@ async fn removal_failure_is_visible() {
 #[tokio::test]
 async fn legacy_add_dialog_routes_antigravity_to_the_browser_login_flow() {
     let tmp = tempfile::tempdir().unwrap();
-    std::env::set_var("XDG_CONFIG_HOME", tmp.path());
+    let _xdg = EnvGuard::set("XDG_CONFIG_HOME", tmp.path()).await;
     let (mut app, client, _) = app_with_account(false);
     app.active_modal = Some(Modal::AddAccount {
         label: "Work Google".into(),

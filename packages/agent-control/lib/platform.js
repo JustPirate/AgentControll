@@ -9,23 +9,50 @@ const SUPPORTED_TARGETS = {
   'linux-x64': 'x86_64-unknown-linux-gnu',
   'darwin-x64': 'x86_64-apple-darwin',
   'darwin-arm64': 'aarch64-apple-darwin',
+  'win32-x64': 'x86_64-pc-windows-msvc',
 };
+
+/**
+ * Returns the active platform identifier (respecting AGENTCONTROL_PLATFORM override).
+ */
+function getEffectivePlatform() {
+  return process.env.AGENTCONTROL_PLATFORM || os.platform();
+}
+
+/**
+ * Returns true if the given target triple or platform is Windows.
+ */
+function isWindowsTarget(targetOrPlatform) {
+  return (
+    targetOrPlatform === 'win32' ||
+    (typeof targetOrPlatform === 'string' && targetOrPlatform.includes('windows'))
+  );
+}
+
+/**
+ * Returns the executable file extension for the given platform ('.exe' on win32, '' otherwise).
+ */
+function getBinaryExtension(platform = getEffectivePlatform()) {
+  return platform === 'win32' ? '.exe' : '';
+}
+
+/**
+ * Returns the platform-appropriate binary filename (appending '.exe' on win32 if needed).
+ */
+function getBinaryFilename(binaryName, platform = getEffectivePlatform()) {
+  const ext = getBinaryExtension(platform);
+  if (!ext || binaryName.endsWith(ext)) {
+    return binaryName;
+  }
+  return `${binaryName}${ext}`;
+}
 
 /**
  * Returns the target triple for the current system, or throws a helpful error.
  */
 function getTargetTriple() {
-  const platform = process.env.AGENTCONTROL_PLATFORM || os.platform();
+  const platform = getEffectivePlatform();
   const arch = process.env.AGENTCONTROL_ARCH || os.arch();
-
-  if (platform === 'win32') {
-    throw new Error(
-      'AgentControll requires POSIX Unix domain sockets (mode 0600) and native terminal signals.\n' +
-      'Windows users should run AgentControll inside WSL2 (Windows Subsystem for Linux):\n' +
-      '  wsl --install\n' +
-      'Inside WSL2, run: npx agentcontroll'
-    );
-  }
 
   const key = `${platform}-${arch}`;
   const target = SUPPORTED_TARGETS[key];
@@ -46,12 +73,17 @@ function getTargetTriple() {
  * Returns the release archive name for a given version and target triple.
  */
 function getArchiveName(version, target) {
-  return `agentcontroll-v${version}-${target}.tar.gz`;
+  const ext = isWindowsTarget(target) ? 'zip' : 'tar.gz';
+  return `agentcontroll-v${version}-${target}.${ext}`;
 }
 
 
 module.exports = {
   SUPPORTED_TARGETS,
+  getEffectivePlatform,
+  isWindowsTarget,
+  getBinaryExtension,
+  getBinaryFilename,
   getTargetTriple,
   getArchiveName,
 };

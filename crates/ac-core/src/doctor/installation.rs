@@ -1,5 +1,5 @@
 use super::{CheckResult, Doctor};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 pub fn check_installation(doctor: &Doctor, checks: &mut Vec<CheckResult>) {
     let native_version = env!("CARGO_PKG_VERSION");
@@ -68,7 +68,7 @@ pub fn check_installation(doctor: &Doctor, checks: &mut Vec<CheckResult>) {
                     "installation.npm_sync",
                     "Package & native binary version consistency",
                     format!("npm package is v{npm_ver}, but running native binary is v{native_version}"),
-                    format!("Run `npm update -g agentcontroll` or check that your PATH resolves the expected binary version."),
+                    "Run `npm update -g agentcontroll` or check that your PATH resolves the expected binary version.".to_string(),
                 ));
             }
         }
@@ -126,30 +126,7 @@ pub fn check_installation(doctor: &Doctor, checks: &mut Vec<CheckResult>) {
 
 /// Helper to search for all occurrences of a binary in PATH.
 pub fn find_in_path(binary: &str) -> Option<Vec<PathBuf>> {
-    let path_val = std::env::var("PATH").ok()?;
-    let mut matches = Vec::new();
-    for dir in path_val.split(':') {
-        if dir.is_empty() {
-            continue;
-        }
-        let candidate = Path::new(dir).join(binary);
-        if candidate.is_file() {
-            // Check executable permission on Unix
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                if let Ok(meta) = candidate.metadata() {
-                    if meta.permissions().mode() & 0o111 != 0 {
-                        matches.push(candidate);
-                    }
-                }
-            }
-            #[cfg(not(unix))]
-            {
-                matches.push(candidate);
-            }
-        }
-    }
+    let matches = crate::platform::paths::find_executable_in_path(binary);
     if matches.is_empty() {
         None
     } else {
@@ -160,11 +137,22 @@ pub fn find_in_path(binary: &str) -> Option<Vec<PathBuf>> {
 /// Detects npm package version if installed globally or in node_modules.
 fn detect_npm_version(doctor: &Doctor) -> Option<String> {
     let home = doctor.home_dir();
-    let candidates = [
+    let mut candidates = vec![
         home.join(".npm-global/lib/node_modules/agentcontroll/package.json"),
         PathBuf::from("/usr/local/lib/node_modules/agentcontroll/package.json"),
         PathBuf::from("/usr/lib/node_modules/agentcontroll/package.json"),
     ];
+    if cfg!(windows) {
+        if let Ok(appdata) = std::env::var("APPDATA") {
+            candidates.push(
+                PathBuf::from(appdata)
+                    .join("npm")
+                    .join("node_modules")
+                    .join("agentcontroll")
+                    .join("package.json"),
+            );
+        }
+    }
 
     for candidate in &candidates {
         if candidate.is_file() {

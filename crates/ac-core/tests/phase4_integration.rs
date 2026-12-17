@@ -85,11 +85,9 @@ where
         if start.elapsed() > timeout {
             panic!("timed out waiting for event");
         }
-        if let Ok(evt) = tokio::time::timeout(Duration::from_millis(200), rx.recv()).await {
-            if let Ok(e) = evt {
-                if predicate(&e) {
-                    return e;
-                }
+        if let Ok(Ok(e)) = tokio::time::timeout(Duration::from_millis(200), rx.recv()).await {
+            if predicate(&e) {
+                return e;
             }
         }
     }

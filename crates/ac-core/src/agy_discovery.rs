@@ -92,9 +92,7 @@ pub struct ConversationHistory {
 
 /// Fallback or default home directory.
 fn home_dir() -> PathBuf {
-    std::env::var("HOME")
-        .map(PathBuf::from)
-        .unwrap_or_else(|_| PathBuf::from("/tmp"))
+    crate::platform::paths::home_dir()
 }
 
 /// Default host `~/.gemini` directory.
@@ -102,8 +100,21 @@ pub fn default_host_gemini_dir() -> PathBuf {
     home_dir().join(".gemini")
 }
 
-/// Decode a `file:///...` URI string to a normalised absolute `PathBuf`.
-pub fn parse_workspace_uri(uri: &str) -> Option<PathBuf> {
+fn strip_leading_slash_before_windows_drive(path: &str) -> &str {
+    let bytes = path.as_bytes();
+    if bytes.len() >= 3
+        && bytes[0] == b'/'
+        && bytes[1].is_ascii_alphabetic()
+        && bytes[2] == b':'
+        && (bytes.len() == 3 || bytes[3] == b'/' || bytes[3] == b'\\')
+    {
+        &path[1..]
+    } else {
+        path
+    }
+}
+
+fn parse_workspace_uri_str(uri: &str, strip_windows_drive_slash: bool) -> Option<String> {
     let trimmed = uri.trim();
     if trimmed.is_empty() {
         return None;
@@ -118,7 +129,17 @@ pub fn parse_workspace_uri(uri: &str) -> Option<PathBuf> {
     };
 
     let decoded = percent_decode_path(path_str);
-    let p = PathBuf::from(decoded);
+    if strip_windows_drive_slash {
+        Some(strip_leading_slash_before_windows_drive(&decoded).to_string())
+    } else {
+        Some(decoded)
+    }
+}
+
+/// Decode a `file:///...` URI string to a normalised absolute `PathBuf`.
+pub fn parse_workspace_uri(uri: &str) -> Option<PathBuf> {
+    let normalized = parse_workspace_uri_str(uri, cfg!(windows))?;
+    let p = PathBuf::from(normalized);
     if p.is_absolute() {
         Some(p)
     } else {
@@ -190,11 +211,9 @@ pub fn read_conversations_from_db(
         return Ok(Vec::new());
     }
 
-    let conn = Connection::open_with_flags(
-        db_path,
-        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_URI,
-    )
-    .with_context(|| format!("Opening read-only SQLite database at {}", db_path.display()))?;
+    let conn = Connection::open_with_flags(db_path, OpenFlags::SQLITE_OPEN_READ_ONLY)
+        .with_context(|| format!("Opening read-only SQLite database at {}", db_path.display()))?;
+    let _ = conn.busy_timeout(std::time::Duration::from_secs(2));
 
     // Check if the expected table exists
     let table_exists: bool = conn
@@ -325,9 +344,16 @@ pub fn discover_profile_conversations(
             continue;
         }
 
-        let convos = read_conversations_from_db(&summaries_db, &conv_dir, false, Some(account_id.clone()))
-            .with_context(|| format!("Reading conversation index for profile {}", account_id.0))?;
-        all.extend(convos);
+        match read_conversations_from_db(&summaries_db, &conv_dir, false, Some(account_id.clone()))
+        {
+            Ok(convos) => all.extend(convos),
+            Err(e) => {
+                tracing::warn!(
+                    "Skipping conversation index for profile {}: {e}",
+                    account_id.0
+                );
+            }
+        }
     }
 
     Ok(all)
@@ -590,32 +616,18 @@ fn ensure_private_dir(dir: &Path) -> Result<()> {
                 }
             })
             .with_context(|| format!("Creating directory at {}", cur.display()))?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            fs::set_permissions(&cur, fs::Permissions::from_mode(0o700))
-                .with_context(|| format!("Setting 0700 permissions on {}", cur.display()))?;
-        }
+        crate::platform::paths::set_private_dir(&cur)
+            .with_context(|| format!("Setting 0700 permissions on {}", cur.display()))?;
     }
 
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(dir, fs::Permissions::from_mode(0o700))
-            .with_context(|| format!("Setting 0700 permissions on {}", dir.display()))?;
-    }
+    crate::platform::paths::set_private_dir(dir)
+        .with_context(|| format!("Setting 0700 permissions on {}", dir.display()))?;
     Ok(())
 }
 
 fn set_private_file_perms(path: &Path) -> Result<()> {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(path, fs::Permissions::from_mode(0o600))
-            .with_context(|| format!("Setting 0600 permissions on {}", path.display()))?;
-    }
-    #[cfg(not(unix))]
-    let _ = path;
+    crate::platform::paths::set_private_file(path)
+        .with_context(|| format!("Setting 0600 permissions on {}", path.display()))?;
     Ok(())
 }
 
@@ -626,8 +638,9 @@ fn remove_if_symlink(path: &Path) -> Result<()> {
                 Ok(()) => {}
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
                 Err(e) => {
-                    return Err(e)
-                        .with_context(|| format!("Removing existing symlink at {}", path.display()));
+                    return Err(e).with_context(|| {
+                        format!("Removing existing symlink at {}", path.display())
+                    });
                 }
             }
         }
@@ -647,24 +660,13 @@ fn copy_file_private(src: &Path, dst: &Path) -> Result<()> {
     ensure_private_dir(parent)?;
     remove_if_symlink(dst)?;
 
-    let file_name = dst
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or("file");
+    let file_name = dst.file_name().and_then(|n| n.to_str()).unwrap_or("file");
     let tmp = parent.join(format!(".{file_name}.tmp-{}", ulid::Ulid::new()));
 
     let res = (|| -> Result<()> {
         let mut src_file = fs::File::open(src)
             .with_context(|| format!("Opening source file {}", src.display()))?;
-        let mut opts = fs::OpenOptions::new();
-        opts.write(true).create_new(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            opts.mode(0o600);
-        }
-        let mut dst_file = opts
-            .open(&tmp)
+        let mut dst_file = crate::platform::paths::open_private_create_new(&tmp)
             .with_context(|| format!("Creating staging file {}", tmp.display()))?;
         std::io::copy(&mut src_file, &mut dst_file)?;
         dst_file.sync_all()?;
@@ -710,7 +712,10 @@ fn backup_sqlite_db_private(src_db: &Path, dst_db: &Path, cid: &str) -> Result<(
     let meta = fs::symlink_metadata(src_db)
         .with_context(|| format!("Inspecting source db {}", src_db.display()))?;
     if meta.file_type().is_symlink() {
-        bail!("Refusing symlinked conversation database: {}", src_db.display());
+        bail!(
+            "Refusing symlinked conversation database: {}",
+            src_db.display()
+        );
     }
     validate_conversation_db(src_db)?;
 
@@ -797,7 +802,7 @@ fn sync_conversation_summary(
         bail!("Conversation summary table has no conversation_id column");
     }
     let source_values: Vec<Value> = {
-        let sql = format!("SELECT * FROM conversation_summaries WHERE conversation_id = ?1");
+        let sql = "SELECT * FROM conversation_summaries WHERE conversation_id = ?1".to_string();
         let mut statement = source.prepare(&sql)?;
         let count = statement.column_count();
         let mut rows = statement.query([conversation_id])?;
@@ -867,11 +872,10 @@ fn table_columns(connection: &Connection, table: &str) -> Result<Vec<String>> {
 /// Ensure a conversation file is accessible inside the given account profile.
 ///
 /// If the file is not already in the profile's `.gemini/antigravity-cli/conversations/`
-/// directory, it locates the external conversation file from host storage and symlinks it
+/// Link (or copy on Windows without symlink privileges) an external conversation
 /// into the profile so `agy --conversation <id>` can open and resume it natively.
 /// Conversations belonging to other account profiles are strictly rejected to enforce
 /// account profile isolation.
-#[cfg(unix)]
 pub fn link_conversation_to_profile(
     account_id: &Id,
     conversation_id: &str,
@@ -895,9 +899,7 @@ pub fn link_conversation_to_profile(
         .map(PathBuf::from)
         .unwrap_or_else(default_host_gemini_dir);
     let host_agy_dir = host_base.join("antigravity-cli");
-    let host_file = host_agy_dir
-        .join("conversations")
-        .join(format!("{cid}.db"));
+    let host_file = host_agy_dir.join("conversations").join(format!("{cid}.db"));
     let profile_agy_dir = home.join(".gemini").join("antigravity-cli");
     if target_file.is_file() {
         validate_conversation_db(&target_file)?;
@@ -950,13 +952,13 @@ pub fn link_conversation_to_profile(
 
     validate_conversation_db(&source_file)?;
 
-    // Create symlink into the profile
+    // Create symlink (or copy on Windows if unprivileged) into the profile
     if target_file.symlink_metadata().is_ok() {
         let _ = fs::remove_file(&target_file);
     }
-    std::os::unix::fs::symlink(&source_file, &target_file).with_context(|| {
+    crate::platform::paths::link_or_copy_file(&source_file, &target_file).with_context(|| {
         format!(
-            "Symlinking conversation {} -> {}",
+            "Linking conversation {} -> {}",
             source_file.display(),
             target_file.display()
         )
@@ -978,66 +980,6 @@ pub fn link_conversation_to_profile(
         cid,
         account_id.0
     );
-
-    Ok(target_file)
-}
-
-#[cfg(not(unix))]
-pub fn link_conversation_to_profile(
-    account_id: &Id,
-    conversation_id: &str,
-    host_gemini: Option<&Path>,
-) -> Result<PathBuf> {
-    let cid = conversation_id.trim();
-    if !crate::agy_launch::is_valid_conversation_id(cid) {
-        bail!("ValidationError: invalid conversation id: {conversation_id}");
-    }
-    let home = crate::agy_auth::profile_dir(account_id)
-        .map_err(|e| anyhow::anyhow!("Profile directory error: {e}"))?;
-    let target_dir = home
-        .join(".gemini")
-        .join("antigravity-cli")
-        .join("conversations");
-    fs::create_dir_all(&target_dir)
-        .with_context(|| format!("Creating conversations dir at {}", target_dir.display()))?;
-
-    let target_file = target_dir.join(format!("{cid}.db"));
-    if target_file.is_file() {
-        validate_conversation_db(&target_file)?;
-        return Ok(target_file);
-    }
-
-    let host_base = host_gemini
-        .map(PathBuf::from)
-        .unwrap_or_else(default_host_gemini_dir);
-    let host_file = host_base
-        .join("antigravity-cli")
-        .join("conversations")
-        .join(format!("{cid}.db"));
-
-    if !host_file.is_file() {
-        bail!(
-            "Conversation '{}' not found in external Antigravity storage",
-            cid
-        );
-    }
-    validate_conversation_db(&host_file)?;
-
-    fs::copy(&host_file, &target_file).with_context(|| {
-        format!(
-            "Copying conversation {} -> {}",
-            host_file.display(),
-            target_file.display()
-        )
-    })?;
-
-    let host_agy_dir = host_base.join("antigravity-cli");
-    let profile_agy_dir = home.join(".gemini").join("antigravity-cli");
-    sync_conversation_summary(
-        &host_agy_dir.join("conversation_summaries.db"),
-        &profile_agy_dir.join("conversation_summaries.db"),
-        cid,
-    )?;
 
     Ok(target_file)
 }
@@ -1108,13 +1050,34 @@ fn sync_conversation_summary_allowlisted(
         })?;
 
     if has_summaries {
-        copy_table_rows_for_cid(&source, &tx, "conversation_summaries", conversation_id, overwrite, false)?;
+        copy_table_rows_for_cid(
+            &source,
+            &tx,
+            "conversation_summaries",
+            conversation_id,
+            overwrite,
+            false,
+        )?;
     }
     if has_fts {
-        copy_table_rows_for_cid(&source, &tx, "conversations_fts", conversation_id, overwrite, true)?;
+        copy_table_rows_for_cid(
+            &source,
+            &tx,
+            "conversations_fts",
+            conversation_id,
+            overwrite,
+            true,
+        )?;
     }
     if has_parents {
-        copy_table_rows_for_cid(&source, &tx, "conversation_parents", conversation_id, overwrite, false)?;
+        copy_table_rows_for_cid(
+            &source,
+            &tx,
+            "conversation_parents",
+            conversation_id,
+            overwrite,
+            false,
+        )?;
     }
 
     tx.commit().with_context(|| {
@@ -1245,7 +1208,8 @@ fn copy_table_rows_for_cid(
                 return Ok(());
             }
         }
-        let insert_sql = format!("INSERT INTO {quoted_table} ({quoted_cols}) VALUES ({placeholders})");
+        let insert_sql =
+            format!("INSERT INTO {quoted_table} ({quoted_cols}) VALUES ({placeholders})");
         for row_vals in fetched_rows {
             let projected: Vec<Value> = indexes.iter().map(|&idx| row_vals[idx].clone()).collect();
             target.execute(&insert_sql, rusqlite::params_from_iter(projected))?;
@@ -1256,7 +1220,8 @@ fn copy_table_rows_for_cid(
         } else {
             "INSERT OR IGNORE"
         };
-        let insert_sql = format!("{verb} INTO {quoted_table} ({quoted_cols}) VALUES ({placeholders})");
+        let insert_sql =
+            format!("{verb} INTO {quoted_table} ({quoted_cols}) VALUES ({placeholders})");
         for row_vals in fetched_rows {
             let projected: Vec<Value> = indexes.iter().map(|&idx| row_vals[idx].clone()).collect();
             target.execute(&insert_sql, rusqlite::params_from_iter(projected))?;
@@ -1409,7 +1374,8 @@ pub fn import_conversation_to_profile(
     {
         validate_account_id(src_id)?;
         if src_id == target_account_id {
-            if is_regular_non_symlink_file(&target_db) && validate_conversation_db(&target_db).is_ok()
+            if is_regular_non_symlink_file(&target_db)
+                && validate_conversation_db(&target_db).is_ok()
             {
                 return Ok(ImportConversationResult {
                     conversation_id: cid.to_string(),
@@ -1610,8 +1576,7 @@ pub fn read_conversation_history(
                 continue;
             }
             let conv_db = conv_dir.join(format!("{cid}.db"));
-            if is_regular_non_symlink_file(&conv_db) && validate_conversation_db(&conv_db).is_ok()
-            {
+            if is_regular_non_symlink_file(&conv_db) && validate_conversation_db(&conv_db).is_ok() {
                 found = Some((agy_dir, Some(aid), false));
                 break;
             }
@@ -1624,8 +1589,7 @@ pub fn read_conversation_history(
             reject_if_symlink(&host_agy)?;
             reject_if_symlink(&host_conv)?;
             let host_db = host_conv.join(format!("{cid}.db"));
-            if is_regular_non_symlink_file(&host_db) && validate_conversation_db(&host_db).is_ok()
-            {
+            if is_regular_non_symlink_file(&host_db) && validate_conversation_db(&host_db).is_ok() {
                 (host_agy, None, true)
             } else {
                 bail!("Conversation '{}' not found", cid);
@@ -1858,10 +1822,9 @@ fn read_brain_transcript_turns(agy_dir: &Path, cid: &str) -> Vec<ConversationTur
                 continue;
             }
 
-            let is_user =
-                entry_type == "USER_INPUT" || matches!(source, "USER_EXPLICIT" | "USER");
-            let is_agent = entry_type == "PLANNER_RESPONSE"
-                || (source == "MODEL" && entry_type != "GENERIC");
+            let is_user = entry_type == "USER_INPUT" || matches!(source, "USER_EXPLICIT" | "USER");
+            let is_agent =
+                entry_type == "PLANNER_RESPONSE" || (source == "MODEL" && entry_type != "GENERIC");
 
             if is_user {
                 let cleaned = clean_user_transcript_content(content);
@@ -1939,4 +1902,95 @@ fn clean_user_transcript_content(raw: &str) -> String {
         }
     }
     cleaned.trim().to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_workspace_uri_handles_windows_drive_paths() {
+        assert_eq!(
+            parse_workspace_uri_str("file:///C:/Users/test/repo", true).as_deref(),
+            Some("C:/Users/test/repo")
+        );
+        assert_eq!(
+            parse_workspace_uri_str("file:///C%3A/Users/my%20repo", true).as_deref(),
+            Some("C:/Users/my repo")
+        );
+        assert_eq!(
+            parse_workspace_uri_str("file:///d:/", true).as_deref(),
+            Some("d:/")
+        );
+        // Unix-style paths keep their leading slash even when Windows drive stripping is enabled.
+        assert_eq!(
+            parse_workspace_uri_str("file:///home/user/repo", true).as_deref(),
+            Some("/home/user/repo")
+        );
+        assert_eq!(
+            parse_workspace_uri("file:///home/user/repo"),
+            Some(PathBuf::from("/home/user/repo"))
+        );
+        #[cfg(windows)]
+        assert_eq!(
+            parse_workspace_uri("file:///C:/Users/test/repo"),
+            Some(PathBuf::from("C:/Users/test/repo"))
+        );
+    }
+
+    #[test]
+    fn read_conversations_handles_uri_special_chars_and_discover_skips_corrupt_profile() {
+        let dir = tempfile::tempdir().unwrap();
+        let prof_dir = dir.path().join("profiles");
+
+        // Profile 1 has a corrupt SQLite DB
+        let p_bad = prof_dir
+            .join("acct-bad")
+            .join(".gemini")
+            .join("antigravity-cli");
+        std::fs::create_dir_all(&p_bad).unwrap();
+        std::fs::write(
+            p_bad.join("conversation_summaries.db"),
+            b"not a sqlite file",
+        )
+        .unwrap();
+
+        // Profile 2 has a valid DB
+        let p_good = prof_dir
+            .join("acct-good")
+            .join(".gemini")
+            .join("antigravity-cli");
+        let conv_dir = p_good.join("conversations");
+        std::fs::create_dir_all(&conv_dir).unwrap();
+        let good_db = p_good.join("conversation_summaries.db");
+        {
+            let conn = Connection::open(&good_db).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE conversation_summaries (
+                    conversation_id TEXT PRIMARY KEY,
+                    title TEXT,
+                    preview TEXT,
+                    step_count INTEGER,
+                    last_modified_time TEXT,
+                    workspace_uris TEXT
+                );
+                INSERT INTO conversation_summaries VALUES ('c1', 'T1', 'P1', 1, '2026-01-01T00:00:00Z', '[]');",
+            )
+            .unwrap();
+        }
+        std::fs::copy(&good_db, conv_dir.join("c1.db")).unwrap();
+
+        let convos = discover_profile_conversations(Some(&prof_dir)).unwrap();
+        assert_eq!(convos.len(), 1);
+        assert_eq!(convos[0].conversation_id, "c1");
+
+        // Direct DB path containing '?' and '#' must also open cleanly without SQLite URI error
+        let special_dir = dir.path().join("dir?with#chars");
+        std::fs::create_dir_all(&special_dir).unwrap();
+        let special_db = special_dir.join("summaries.db");
+        std::fs::copy(&good_db, &special_db).unwrap();
+        std::fs::copy(&good_db, special_dir.join("c1.db")).unwrap();
+        let direct = read_conversations_from_db(&special_db, &special_dir, false, None).unwrap();
+        assert_eq!(direct.len(), 1);
+    }
 }

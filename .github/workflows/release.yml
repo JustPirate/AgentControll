@@ -7,16 +7,38 @@ on:
   workflow_dispatch:
     inputs:
       tag_name:
-        description: 'Release tag (e.g. v1.0.0)'
+        description: 'Release tag (e.g. v1.1.0)'
         required: true
-        default: 'v1.0.0'
+        default: 'v1.1.0'
 
 permissions:
   contents: write
 
 jobs:
+  verify-version:
+    name: Verify Release Tag Version Parity
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Verify tag matches Cargo.toml and package.json
+        run: |
+          TAG="${{ github.event.inputs.tag_name || github.ref_name }}"
+          TAG_VER="${TAG#v}"
+          CARGO_VER="$(awk -F'"' '/^version = / { print $2; exit }' Cargo.toml)"
+          NPM_VER="$(node -p "require('./packages/agent-control/package.json').version")"
+          echo "Tag version:  ${TAG_VER}"
+          echo "Cargo.toml:   ${CARGO_VER}"
+          echo "package.json: ${NPM_VER}"
+          if [ "${TAG_VER}" != "${CARGO_VER}" ] || [ "${TAG_VER}" != "${NPM_VER}" ]; then
+            echo "ERROR: Version mismatch between release tag (${TAG_VER}), Cargo.toml (${CARGO_VER}), and packages/agent-control/package.json (${NPM_VER})." >&2
+            exit 1
+          fi
+
   build-release:
     name: Build ${{ matrix.target }}
+    needs: verify-version
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
@@ -31,6 +53,9 @@ jobs:
           - os: macos-latest
             target: aarch64-apple-darwin
             use_cross: false
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+            use_cross: false
 
     steps:
       - name: Checkout repository
@@ -41,30 +66,41 @@ jobs:
         with:
           targets: ${{ matrix.target }}
 
-      - name: Extract Version
-        id: vars
+      - name: Extract Version (Unix)
+        id: vars_unix
+        if: matrix.os != 'windows-latest'
         run: |
           VERSION="${{ github.event.inputs.tag_name || github.ref_name }}"
           VERSION="${VERSION#v}"
           echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
 
+      - name: Extract Version (Windows)
+        id: vars_win
+        if: matrix.os == 'windows-latest'
+        shell: pwsh
+        run: |
+          $raw = "${{ github.event.inputs.tag_name || github.ref_name }}"
+          $version = $raw.TrimStart("v")
+          $msiVersion = ($version -split '-')[0]
+          "version=$version" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          "msi_version=$msiVersion" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+
       - name: Build Release Binaries
         run: |
           cargo build --release --workspace --target ${{ matrix.target }}
 
-      - name: Package Archive
+      - name: Package Archive (Unix)
+        if: matrix.os != 'windows-latest'
         run: |
-          VERSION="${{ steps.vars.outputs.version }}"
+          VERSION="${{ steps.vars_unix.outputs.version }}"
           TARGET="${{ matrix.target }}"
           ARCHIVE_NAME="agentcontroll-v${VERSION}-${TARGET}.tar.gz"
           BIN_DIR="target/${TARGET}/release"
-          
+
           mkdir -p dist
-          # Ensure all required binaries are executable before packaging:
-          # agentcontroll (primary), agent-control, ac, agentcontrold
           chmod +x "${BIN_DIR}/agentcontroll" "${BIN_DIR}/agent-control" "${BIN_DIR}/ac" "${BIN_DIR}/agentcontrold"
           tar -czf "dist/${ARCHIVE_NAME}" -C "${BIN_DIR}" agentcontroll agent-control ac agentcontrold
-          
+
           cd dist
           if command -v sha256sum >/dev/null 2>&1; then
             sha256sum "${ARCHIVE_NAME}" > "${ARCHIVE_NAME}.sha256"
@@ -72,18 +108,114 @@ jobs:
             shasum -a 256 "${ARCHIVE_NAME}" > "${ARCHIVE_NAME}.sha256"
           fi
 
+      - name: Package Archive & Windows MSI
+        if: matrix.os == 'windows-latest'
+        shell: pwsh
+        run: |
+          $version = "${{ steps.vars_win.outputs.version }}"
+          $msiVersion = "${{ steps.vars_win.outputs.msi_version }}"
+          $target = "${{ matrix.target }}"
+          $binDir = "target\$target\release"
+          $archiveName = "agentcontroll-v$version-$target.zip"
+          $msiName = "agentcontroll-v$version-$target.msi"
+
+          New-Item -ItemType Directory -Path "dist" -Force | Out-Null
+
+          $files = @(
+            "$binDir\agentcontroll.exe",
+            "$binDir\agent-control.exe",
+            "$binDir\ac.exe",
+            "$binDir\agentcontrold.exe"
+          )
+          Compress-Archive -Path $files -DestinationPath "dist\$archiveName" -Force
+
+          $zipHash = (Get-FileHash -Algorithm SHA256 "dist\$archiveName").Hash.ToLowerInvariant()
+          "$zipHash  $archiveName" | Out-File -FilePath "dist\$archiveName.sha256" -Encoding ascii
+
+          dotnet tool install --global wix --version 4.*
+          $env:PATH = "$env:USERPROFILE\.dotnet\tools;$env:PATH"
+          wix build packaging\windows\agentcontroll.wxs `
+            -d Version="$msiVersion" `
+            -d BinDir="$binDir" `
+            -o "dist\$msiName"
+
+          $msiHash = (Get-FileHash -Algorithm SHA256 "dist\$msiName").Hash.ToLowerInvariant()
+          "$msiHash  $msiName" | Out-File -FilePath "dist\$msiName.sha256" -Encoding ascii
+
       - name: Upload Artifact
         uses: actions/upload-artifact@v4
         with:
           name: release-${{ matrix.target }}
           path: dist/*
 
-  create-draft-release:
-    name: Create Draft GitHub Release
+  package-linux-distros:
+    name: Build Linux .deb & .rpm Packages
     needs: build-release
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Extract Version
+        id: vars
+        run: |
+          VERSION="${{ github.event.inputs.tag_name || github.ref_name }}"
+          VERSION="${VERSION#v}"
+          RPM_VERSION="${VERSION//-/_}"
+          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
+          echo "rpm_version=${RPM_VERSION}" >> "$GITHUB_OUTPUT"
+
+      - name: Download Linux Release Archive
+        uses: actions/download-artifact@v4
+        with:
+          name: release-x86_64-unknown-linux-gnu
+          path: download
+
+      - name: Build .deb Package
+        run: |
+          VERSION="${{ steps.vars.outputs.version }}"
+          mkdir -p /tmp/ac-linux-bin dist
+          tar -xzf "download/agentcontroll-v${VERSION}-x86_64-unknown-linux-gnu.tar.gz" -C /tmp/ac-linux-bin
+          bash packaging/deb/build-deb.sh "${VERSION}" amd64 /tmp/ac-linux-bin
+          cd dist
+          for f in *.deb; do
+            sha256sum "$f" > "${f}.sha256"
+          done
+
+      - name: Install rpmbuild
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y rpm
+
+      - name: Build .rpm Package
+        run: |
+          RPM_VERSION="${{ steps.vars.outputs.rpm_version }}"
+          mkdir -p "${GITHUB_WORKSPACE}/rpmbuild"
+          rpmbuild -bb packaging/rpm/agentcontroll.spec \
+            --define "_topdir ${GITHUB_WORKSPACE}/rpmbuild" \
+            --define "pkg_version ${RPM_VERSION}" \
+            --define "prebuilt_bindir /tmp/ac-linux-bin" \
+            --define "source_root ${GITHUB_WORKSPACE}"
+          find "${GITHUB_WORKSPACE}/rpmbuild/RPMS" -name '*.rpm' -exec cp {} dist/ \;
+          cd dist
+          for f in *.rpm; do
+            sha256sum "$f" > "${f}.sha256"
+          done
+
+      - name: Upload Linux Distro Packages
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-linux-distros
+          path: dist/*
+
+  create-draft-release:
+    name: Create GitHub Release & Attestations
+    needs: [build-release, package-linux-distros]
     runs-on: ubuntu-latest
     permissions:
       contents: write
+      id-token: write
+      attestations: write
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -97,8 +229,38 @@ jobs:
       - name: Generate Consolidated SHA256SUMS
         run: |
           cd dist
-          cat *.sha256 > SHA256SUMS
+          cat *.sha256 | sort -k 2 > SHA256SUMS
           rm -f *.sha256
+
+      - name: GPG Sign SHA256SUMS (conditional)
+        if: ${{ secrets.GPG_PRIVATE_KEY != '' }}
+        env:
+          GPG_PRIVATE_KEY: ${{ secrets.GPG_PRIVATE_KEY }}
+          GPG_PASSPHRASE: ${{ secrets.GPG_PASSPHRASE }}
+        run: |
+          printf '%s' "$GPG_PRIVATE_KEY" | gpg --batch --import
+          if [ -n "${GPG_PASSPHRASE:-}" ]; then
+            printf '%s' "$GPG_PASSPHRASE" | gpg --batch --yes --pinentry-mode loopback --passphrase-fd 0 --armor --detach-sign --output dist/SHA256SUMS.asc dist/SHA256SUMS
+          else
+            gpg --batch --yes --armor --detach-sign --output dist/SHA256SUMS.asc dist/SHA256SUMS
+          fi
+
+      - name: Install Cosign (conditional)
+        if: ${{ secrets.COSIGN_PRIVATE_KEY != '' }}
+        uses: sigstore/cosign-installer@v3
+
+      - name: Cosign Sign SHA256SUMS (conditional)
+        if: ${{ secrets.COSIGN_PRIVATE_KEY != '' }}
+        env:
+          COSIGN_PRIVATE_KEY: ${{ secrets.COSIGN_PRIVATE_KEY }}
+          COSIGN_PASSWORD: ${{ secrets.COSIGN_PASSWORD }}
+        run: |
+          cosign sign-blob --yes --key env://COSIGN_PRIVATE_KEY --output-signature dist/SHA256SUMS.sig dist/SHA256SUMS
+
+      - name: Attest Build Provenance
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: 'dist/*'
 
       - name: Create GitHub Release
         uses: softprops/action-gh-release@v2
@@ -108,11 +270,10 @@ jobs:
           draft: false
           prerelease: false
           files: |
-            dist/*.tar.gz
-            dist/SHA256SUMS
+            dist/*
 
   publish-npm:
-    name: Publish NPM Package (Trusted Publishing)
+    name: Publish NPM Package (OIDC Trusted Publishing / NPM_TOKEN)
     needs: [build-release, create-draft-release]
     runs-on: ubuntu-latest
     permissions:
@@ -134,7 +295,19 @@ jobs:
           node --version
           npm --version
 
-      - name: Publish to NPM via OIDC Trusted Publishing
+      - name: Run NPM Package Tests
+        working-directory: packages/agent-control
+        run: npm test
+
+      - name: Publish to NPM (OIDC Trusted Publishing or NPM_TOKEN)
+        working-directory: packages/agent-control
+        env:
+          NPM_TOKEN: ${{ secrets.NPM_TOKEN }}
         run: |
-          cd packages/agent-control
+          if [ -n "${NPM_TOKEN:-}" ]; then
+            echo "Publishing using NPM_TOKEN secret with provenance..."
+            export NODE_AUTH_TOKEN="${NPM_TOKEN}"
+          else
+            echo "Publishing via GitHub OIDC Trusted Publishing..."
+          fi
           npm publish --provenance --access public

@@ -6,48 +6,71 @@ pub fn check_system(_doctor: &Doctor, checks: &mut Vec<CheckResult>) {
     let arch = env::consts::ARCH;
 
     // OS & Arch compatibility
-    let (status_title, os_detail) = match os {
+    let (status_title, os_detail, supported) = match os {
         "linux" => {
             let kernel = std::fs::read_to_string("/proc/sys/kernel/osrelease")
                 .map(|k| k.trim().to_string())
                 .unwrap_or_else(|_| "unknown kernel".to_string());
-            ("Linux", format!("kernel {kernel}"))
+            ("Linux", format!("kernel {kernel}"), true)
         }
-        "macos" => ("macOS", "Darwin".to_string()),
-        "windows" => ("Windows", "PTY/Unix features limited".to_string()),
-        other => (other, "untested platform".to_string()),
+        "macos" => ("macOS", "Darwin".to_string(), true),
+        "windows" => (
+            "Windows",
+            "Native Windows (Named Pipes + ConPTY)".to_string(),
+            true,
+        ),
+        other => (other, "untested platform".to_string(), false),
     };
 
-    if os == "windows" {
-        checks.push(CheckResult::warn(
-            "system.platform",
-            "Platform compatibility",
-            format!("{status_title} {arch} ({os_detail})"),
-            "AgentControll Antigravity account profiles and PTY features require a Unix-like environment (Linux / macOS).",
-        ));
-    } else {
+    if supported {
         checks.push(CheckResult::pass(
             "system.platform",
             "Platform compatibility",
             format!("{status_title} {arch} ({os_detail})"),
         ));
+    } else {
+        checks.push(CheckResult::warn(
+            "system.platform",
+            "Platform compatibility",
+            format!("{status_title} {arch} ({os_detail})"),
+            "AgentControll is primarily tested on Linux, macOS, and Windows.",
+        ));
     }
 
     // Shell
-    let shell = env::var("SHELL").unwrap_or_else(|_| "unknown".to_string());
+    let shell = if cfg!(windows) {
+        env::var("COMSPEC")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| env::var("SHELL").ok().filter(|s| !s.trim().is_empty()))
+            .unwrap_or_else(|| "cmd.exe".to_string())
+    } else {
+        env::var("SHELL")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| "unknown".to_string())
+    };
     checks.push(CheckResult::pass("system.shell", "User shell", shell));
 
-    // HOME
-    match env::var("HOME") {
-        Ok(h) if !h.trim().is_empty() => {
+    // HOME / USERPROFILE
+    let home_val = if cfg!(windows) {
+        env::var("USERPROFILE")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| env::var("HOME").ok().filter(|s| !s.trim().is_empty()))
+    } else {
+        env::var("HOME").ok().filter(|s| !s.trim().is_empty())
+    };
+    match home_val {
+        Some(h) => {
             checks.push(CheckResult::pass("system.home", "Home directory (HOME)", h));
         }
-        _ => {
+        None => {
             checks.push(CheckResult::fail(
                 "system.home",
                 "Home directory (HOME)",
-                "HOME environment variable is unset or empty",
-                "Set the HOME environment variable in your shell configuration.",
+                "HOME/USERPROFILE environment variable is unset or empty",
+                "Set the HOME (Unix) or USERPROFILE (Windows) environment variable.",
             ));
         }
     }
@@ -55,7 +78,7 @@ pub fn check_system(_doctor: &Doctor, checks: &mut Vec<CheckResult>) {
     // PATH
     match env::var("PATH") {
         Ok(p) if !p.trim().is_empty() => {
-            let count = p.split(':').filter(|s| !s.is_empty()).count();
+            let count = crate::platform::paths::split_path_env(&p).len();
             checks.push(
                 CheckResult::pass(
                     "system.path",
@@ -75,27 +98,38 @@ pub fn check_system(_doctor: &Doctor, checks: &mut Vec<CheckResult>) {
         }
     }
 
-    // XDG directories
-    let mut xdg_info = Vec::new();
-    for var in [
-        "XDG_CONFIG_HOME",
-        "XDG_DATA_HOME",
-        "XDG_CACHE_HOME",
-        "XDG_RUNTIME_DIR",
-    ] {
+    // XDG / AppData directories
+    let mut env_dirs = Vec::new();
+    let vars: &[&str] = if cfg!(windows) {
+        &[
+            "APPDATA",
+            "LOCALAPPDATA",
+            "XDG_CONFIG_HOME",
+            "XDG_DATA_HOME",
+            "XDG_CACHE_HOME",
+        ]
+    } else {
+        &[
+            "XDG_CONFIG_HOME",
+            "XDG_DATA_HOME",
+            "XDG_CACHE_HOME",
+            "XDG_RUNTIME_DIR",
+        ]
+    };
+    for var in vars {
         if let Ok(val) = env::var(var) {
             if !val.trim().is_empty() {
-                xdg_info.push(format!("{var}={val}"));
+                env_dirs.push(format!("{var}={val}"));
             }
         }
     }
-    let summary = if xdg_info.is_empty() {
-        "Default XDG fallback paths in use (no explicit overrides)".to_string()
+    let summary = if env_dirs.is_empty() {
+        "Default platform directory fallback paths in use (no explicit overrides)".to_string()
     } else {
-        format!("{} explicit XDG variables set", xdg_info.len())
+        format!("{} directory environment variables set", env_dirs.len())
     };
     checks.push(
-        CheckResult::pass("system.xdg", "XDG environment", summary)
-            .with_details(xdg_info.join(", ")),
+        CheckResult::pass("system.xdg", "Platform directories", summary)
+            .with_details(env_dirs.join(", ")),
     );
 }

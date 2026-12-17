@@ -6,6 +6,7 @@ use ac_core::{
     adapter::CompositeAdapterFactory,
     event_store::EventStore,
     ipc::IpcServer,
+    platform::ipc::{split_stream, IpcStream},
     session::manager::{SessionManager, SessionManagerHandle},
     types::{AgentEvent, ApiResponse, EventKind, TokenScope},
     ws::{TokenRegistry, WsServer},
@@ -16,7 +17,6 @@ use std::time::Duration;
 use tempfile::tempdir;
 use tokio::{
     io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
-    net::UnixStream,
     sync::{broadcast, mpsc},
 };
 use tokio_tungstenite::{
@@ -92,7 +92,7 @@ async fn test_ws_unauthenticated_connection_rejected_or_denied() {
         "id": "test-1",
         "cmd": "daemon.status"
     });
-    ws.send(Message::Text(serde_json::to_string(&req).unwrap().into()))
+    ws.send(Message::Text(serde_json::to_string(&req).unwrap()))
         .await
         .unwrap();
 
@@ -108,11 +108,9 @@ async fn test_ws_unauthenticated_connection_rejected_or_denied() {
         "cmd": "auth",
         "params": { "token": "invalid-tok" }
     });
-    ws.send(Message::Text(
-        serde_json::to_string(&auth_bad).unwrap().into(),
-    ))
-    .await
-    .unwrap();
+    ws.send(Message::Text(serde_json::to_string(&auth_bad).unwrap()))
+        .await
+        .unwrap();
     let msg = ws.next().await.unwrap().unwrap();
     let resp: ApiResponse = serde_json::from_str(&msg.to_string()).unwrap();
     assert!(!resp.ok);
@@ -125,17 +123,15 @@ async fn test_ws_unauthenticated_connection_rejected_or_denied() {
         "cmd": "auth",
         "params": { "token": "read-token" }
     });
-    ws.send(Message::Text(
-        serde_json::to_string(&auth_ok).unwrap().into(),
-    ))
-    .await
-    .unwrap();
+    ws.send(Message::Text(serde_json::to_string(&auth_ok).unwrap()))
+        .await
+        .unwrap();
     let msg = ws.next().await.unwrap().unwrap();
     let resp: ApiResponse = serde_json::from_str(&msg.to_string()).unwrap();
     assert!(resp.ok);
 
     // Now command succeeds
-    ws.send(Message::Text(serde_json::to_string(&req).unwrap().into()))
+    ws.send(Message::Text(serde_json::to_string(&req).unwrap()))
         .await
         .unwrap();
     let msg = ws.next().await.unwrap().unwrap();
@@ -168,9 +164,7 @@ async fn test_ws_header_auth_and_scope_enforcement() {
     // Read command allowed
     let list_req = json!({ "v": 1, "id": "list-1", "cmd": "session.list" });
     ws_read
-        .send(Message::Text(
-            serde_json::to_string(&list_req).unwrap().into(),
-        ))
+        .send(Message::Text(serde_json::to_string(&list_req).unwrap()))
         .await
         .unwrap();
     let msg = ws_read.next().await.unwrap().unwrap();
@@ -188,9 +182,7 @@ async fn test_ws_header_auth_and_scope_enforcement() {
         }
     });
     ws_read
-        .send(Message::Text(
-            serde_json::to_string(&mutate_req).unwrap().into(),
-        ))
+        .send(Message::Text(serde_json::to_string(&mutate_req).unwrap()))
         .await
         .unwrap();
     let msg = ws_read.next().await.unwrap().unwrap();
@@ -204,9 +196,7 @@ async fn test_ws_header_auth_and_scope_enforcement() {
 
     // Mutating command allowed for Admin scope
     ws_admin
-        .send(Message::Text(
-            serde_json::to_string(&mutate_req).unwrap().into(),
-        ))
+        .send(Message::Text(serde_json::to_string(&mutate_req).unwrap()))
         .await
         .unwrap();
     let msg = ws_admin.next().await.unwrap().unwrap();
@@ -253,11 +243,9 @@ async fn test_ws_subscription_filtering_and_catchup_replay() {
             "since_seq": 0
         }
     });
-    ws.send(Message::Text(
-        serde_json::to_string(&sub_req).unwrap().into(),
-    ))
-    .await
-    .unwrap();
+    ws.send(Message::Text(serde_json::to_string(&sub_req).unwrap()))
+        .await
+        .unwrap();
 
     // First frame is subscribe command ack
     let ack_msg = ws.next().await.unwrap().unwrap();
@@ -315,7 +303,7 @@ async fn test_version_mismatch_and_validation() {
         "cmd": "daemon.status"
     });
     ws.send(Message::Text(
-        serde_json::to_string(&bad_version_req).unwrap().into(),
+        serde_json::to_string(&bad_version_req).unwrap(),
     ))
     .await
     .unwrap();
@@ -353,9 +341,9 @@ async fn test_ipc_subscription_filtering_and_catchup_replay() {
 
     tokio::time::sleep(Duration::from_millis(50)).await;
 
-    // Connect via Unix Domain Socket
-    let stream = UnixStream::connect(&sock_path).await.unwrap();
-    let (read_half, mut write_half) = stream.into_split();
+    // Connect via IPC
+    let stream = IpcStream::connect(&sock_path).await.unwrap();
+    let (read_half, mut write_half) = split_stream(stream);
     let mut lines = BufReader::new(read_half).lines();
 
     // Send events.subscribe with since_seq: 0 and session_id filter
@@ -402,11 +390,9 @@ async fn test_ws_ping_pong_and_unsubscribe() {
     let (mut ws, _) = connect_async(&ws_url).await.unwrap();
 
     // 1. Send Ping, receive Pong
-    ws.send(Message::Ping(vec![1, 2, 3, 4].into()))
-        .await
-        .unwrap();
+    ws.send(Message::Ping(vec![1, 2, 3, 4])).await.unwrap();
     let resp_msg = ws.next().await.unwrap().unwrap();
-    assert_eq!(resp_msg, Message::Pong(vec![1, 2, 3, 4].into()));
+    assert_eq!(resp_msg, Message::Pong(vec![1, 2, 3, 4]));
 
     // 2. Subscribe and then unsubscribe
     let sub_req = json!({
@@ -414,11 +400,9 @@ async fn test_ws_ping_pong_and_unsubscribe() {
         "id": "sub-1",
         "cmd": "events.subscribe"
     });
-    ws.send(Message::Text(
-        serde_json::to_string(&sub_req).unwrap().into(),
-    ))
-    .await
-    .unwrap();
+    ws.send(Message::Text(serde_json::to_string(&sub_req).unwrap()))
+        .await
+        .unwrap();
     let ack_msg = ws.next().await.unwrap().unwrap();
     let ack: ApiResponse = serde_json::from_str(&ack_msg.to_string()).unwrap();
     assert!(ack.ok);
@@ -428,11 +412,9 @@ async fn test_ws_ping_pong_and_unsubscribe() {
         "id": "unsub-1",
         "cmd": "events.unsubscribe"
     });
-    ws.send(Message::Text(
-        serde_json::to_string(&unsub_req).unwrap().into(),
-    ))
-    .await
-    .unwrap();
+    ws.send(Message::Text(serde_json::to_string(&unsub_req).unwrap()))
+        .await
+        .unwrap();
     let ack_msg = ws.next().await.unwrap().unwrap();
     let ack: ApiResponse = serde_json::from_str(&ack_msg.to_string()).unwrap();
     assert!(ack.ok);
@@ -538,7 +520,8 @@ async fn test_ws_conversation_rbac_and_endpoints() {
         .unwrap()
         .join(".gemini/antigravity-cli");
     std::fs::create_dir_all(a1_agy.join("conversations")).unwrap();
-    let conn = rusqlite::Connection::open(a1_agy.join("conversations").join(format!("{cid}.db"))).unwrap();
+    let conn =
+        rusqlite::Connection::open(a1_agy.join("conversations").join(format!("{cid}.db"))).unwrap();
     conn.execute("CREATE TABLE steps (id INTEGER PRIMARY KEY, txt TEXT)", [])
         .unwrap();
     conn.execute("INSERT INTO steps (txt) VALUES ('ws-step')", [])
@@ -582,13 +565,19 @@ async fn test_ws_conversation_rbac_and_endpoints() {
         "params": { "account_id": "WS Source" }
     });
     ws_read
-        .send(Message::Text(serde_json::to_string(&list_req).unwrap().into()))
+        .send(Message::Text(serde_json::to_string(&list_req).unwrap()))
         .await
         .unwrap();
     let resp: ApiResponse =
         serde_json::from_str(&ws_read.next().await.unwrap().unwrap().to_string()).unwrap();
     assert!(resp.ok, "got: {:?}", resp);
-    assert_eq!(resp.result.unwrap()["conversations"].as_array().unwrap().len(), 1);
+    assert_eq!(
+        resp.result.unwrap()["conversations"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
 
     let show_req = json!({
         "v": 1,
@@ -597,7 +586,7 @@ async fn test_ws_conversation_rbac_and_endpoints() {
         "params": { "conversation_id": cid, "account_id": "WS Source" }
     });
     ws_read
-        .send(Message::Text(serde_json::to_string(&show_req).unwrap().into()))
+        .send(Message::Text(serde_json::to_string(&show_req).unwrap()))
         .await
         .unwrap();
     let resp: ApiResponse =
@@ -616,7 +605,7 @@ async fn test_ws_conversation_rbac_and_endpoints() {
         }
     });
     ws_read
-        .send(Message::Text(serde_json::to_string(&share_req).unwrap().into()))
+        .send(Message::Text(serde_json::to_string(&share_req).unwrap()))
         .await
         .unwrap();
     let resp: ApiResponse =
@@ -629,7 +618,7 @@ async fn test_ws_conversation_rbac_and_endpoints() {
         .await
         .unwrap();
     ws_admin
-        .send(Message::Text(serde_json::to_string(&share_req).unwrap().into()))
+        .send(Message::Text(serde_json::to_string(&share_req).unwrap()))
         .await
         .unwrap();
     let resp: ApiResponse =
@@ -638,6 +627,110 @@ async fn test_ws_conversation_rbac_and_endpoints() {
     let a2_agy = ac_core::agy_auth::profile_dir(&a2)
         .unwrap()
         .join(".gemini/antigravity-cli");
-    assert!(a2_agy.join("conversations").join(format!("{cid}.db")).is_file());
+    assert!(a2_agy
+        .join("conversations")
+        .join(format!("{cid}.db"))
+        .is_file());
     assert!(!a2_agy.join("antigravity-oauth-token").exists());
+}
+
+#[tokio::test]
+async fn test_ws_notification_test_uses_daemon_notification_config() {
+    use ac_core::notifications::{NotificationConfig, WebhookConfig, WebhookFormat};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let hook_addr = listener.local_addr().unwrap();
+    let (hit_tx, mut hit_rx) = mpsc::channel::<String>(4);
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut sock, _)) = listener.accept().await else {
+                break;
+            };
+            let tx = hit_tx.clone();
+            tokio::spawn(async move {
+                let mut buf = [0u8; 4096];
+                if let Ok(n) = sock.read(&mut buf).await {
+                    let body = String::from_utf8_lossy(&buf[..n]).into_owned();
+                    let _ = tx.send(body).await;
+                }
+                let _ = sock
+                    .write_all(
+                        b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
+                    )
+                    .await;
+            });
+        }
+    });
+
+    let notif_cfg = NotificationConfig {
+        desktop_enabled: false,
+        webhooks: vec![WebhookConfig {
+            name: "ws-test".into(),
+            url: format!("http://{hook_addr}/ws-hook"),
+            format: WebhookFormat::GenericJson,
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+
+    let (mgr, acct, evt_tx, _dir) = setup_test_harness().await;
+    let tokens = TokenRegistry::new()
+        .with_token("read-tok", TokenScope::Read)
+        .with_token("admin-tok", TokenScope::Admin);
+
+    let ws_server = WsServer::bind("127.0.0.1:0", mgr, evt_tx, tokens)
+        .await
+        .unwrap()
+        .with_account_manager(acct)
+        .with_notifications(notif_cfg);
+    let local_addr = ws_server.local_addr().unwrap();
+    tokio::spawn(async move { ws_server.run().await });
+
+    // Read token rejected for mutating notification.test
+    let (mut ws_read, _) = connect_async(format!("ws://{local_addr}/?token=read-tok"))
+        .await
+        .unwrap();
+    let req = json!({
+        "v": 1,
+        "id": "notif-read",
+        "cmd": "notification.test",
+        "params": { "title": "WS Test", "body": "Hello" }
+    });
+    ws_read
+        .send(Message::Text(serde_json::to_string(&req).unwrap()))
+        .await
+        .unwrap();
+    let resp: ApiResponse =
+        serde_json::from_str(&ws_read.next().await.unwrap().unwrap().to_string()).unwrap();
+    assert!(!resp.ok);
+    assert_eq!(resp.error.unwrap().code, "PermissionDenied");
+
+    // Admin token succeeds and delivers to configured webhook
+    let (mut ws_admin, _) = connect_async(format!("ws://{local_addr}/?token=admin-tok"))
+        .await
+        .unwrap();
+    let req_ok = json!({
+        "v": 1,
+        "id": "notif-admin",
+        "cmd": "notification.test",
+        "params": { "title": "WS Test", "body": "Delivered" }
+    });
+    ws_admin
+        .send(Message::Text(serde_json::to_string(&req_ok).unwrap()))
+        .await
+        .unwrap();
+    let resp: ApiResponse =
+        serde_json::from_str(&ws_admin.next().await.unwrap().unwrap().to_string()).unwrap();
+    assert!(resp.ok, "unexpected err: {:?}", resp.error);
+    let res = resp.result.unwrap();
+    assert_eq!(res["webhooks_sent"], 1);
+    assert_eq!(res["webhooks_failed"], 0);
+
+    let hit = tokio::time::timeout(Duration::from_secs(2), hit_rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(hit.contains("Delivered"));
 }

@@ -17,13 +17,14 @@ For security controls on the API, see [`SECURITY.md`](SECURITY.md).
 
 | Transport | When available | Authentication |
 |---|---|---|
-| Unix domain socket `$XDG_RUNTIME_DIR/agentcontrol/agentcontrol.sock` (mode 0600) | Always (v1 default) | File system permissions (owner only) |
+| Unix domain socket `$XDG_RUNTIME_DIR/agentcontrol.sock` (mode `0600`) / Windows Named Pipe `\\.\pipe\agentcontroll` | Always (v1 default) | File system permissions (owner only) / Windows pipe ACL |
 | Loopback WebSocket `ws://127.0.0.1:4242` (ADR-009) | Config-enabled (`ws_enabled = true`) | Bearer token (`Authorization`), query string (`?token=`), or in-band `auth` command |
+| Localhost Web Companion `http://127.0.0.1:4243` | Config-enabled (`web_enabled = true`) | Same `TokenRegistry` bearer auth on `POST /api/rpc` and `GET /ws` |
 
-- Unix socket is the primary and mandatory transport for CLI and TUI. Strict filesystem permissions `0600` enforce local isolation.
-- WebSocket transport enables external consumers (AgentDesk, AgentMesh, scripts) to issue commands and stream events over loopback.
-- Scope enforcement: tokens are assigned `read`, `write`, or `admin` scopes. Mutating commands require `write` or `admin` authorization.
-- Both transports share the identical request dispatcher (`dispatch_request`), JSON message schema, and versioning guarantee (`v: 1`). See [`API_CHANGELOG.md`](API_CHANGELOG.md) for full details.
+- Local IPC (Unix socket on Linux/macOS, Named Pipe on Windows) is the primary and mandatory transport for CLI and TUI.
+- WebSocket and Web Companion transports enable browser and external consumers (AgentDesk, AgentMesh, scripts) to inspect state, view diffs (`/api/diff`), issue commands, and stream events over loopback.
+- Scope enforcement: tokens are assigned `read`, `write`, or `admin` scopes (`AC_WS_TOKEN` loads an `admin` token; `ws_auth_token_path` loads `<token>:<scope>` lines). Mutating commands (`is_mutating_cmd`) require `write` or `admin` authorization.
+- All transports share the identical request dispatcher (`dispatch_request_with_config`), JSON message schema, and versioning guarantee (`v: 1`). See [`API_CHANGELOG.md`](API_CHANGELOG.md) for full details.
 
 ### Schema versioning
 
@@ -74,13 +75,14 @@ Subscription filters (all optional, combinable):
 
 | Command | Params | Description |
 |---|---|---|
-| `session.create` | `project_id?`, `task_description`, `agent_type?`, `account_tags?`, `account_id?`, `launch?` | Create a session (state = Idle) without starting it; accepts optional `launch` options (`AgyLaunchOptions`) |
+| `session.create` | `project_id?`, `task_description?`, `agent_type?`, `preset?`, `account_id?`, `working_dir?`, `conversation_id?`, `source_account_id?`, `launch?` | Create a session (state = Idle) without starting it; accepts optional preset and `launch` options (`AgyLaunchOptions`) |
 | `session.start` | `session_id` | Start a created session (Idle → Starting) |
-| `session.create_and_start` | same as create | Shorthand: create + start atomically |
+| `session.create_and_start` / `session.run` | same as `session.create` | Shorthand: create + start atomically |
 | `session.pause` | `session_id` | Pause a Working or WaitingForHuman session |
-| `session.resume` | `session_id` | Resume a Paused session |
+| `session.resume` | `session_id` | Resume a Paused session (or re-run a Stopped/Crashed session) |
 | `session.stop` | `session_id`, `reason?` | Gracefully stop any non-terminal session |
 | `session.remove` / `session.delete` | `session_id` | Permanently remove a terminal session record |
+| `session.discover` | — | Discover Antigravity conversations across host and isolated account profiles |
 | `session.steer` | `session_id`, `message` | Send a steering instruction to a running session |
 | `session.input` | `session_id`, `data` | Send raw terminal input bytes/characters directly to the agent PTY |
 | `session.resize` | `session_id`, `rows`, `cols` | Resize the agent pseudo-terminal geometry |
@@ -88,9 +90,16 @@ Subscription filters (all optional, combinable):
 | `session.switch_account` | `session_id`, `target_account_id` | Switch account for an Idle (rebind) or running session (controlled hand-off) |
 | `session.snapshot` | `session_id` | Capture a provider-neutral context snapshot |
 | `session.handoff` | `session_id`, `target_account_id?` | Initiate a controlled session hand-off |
-| `session.list` | `project_id?`, `state?` | List sessions with optional filters |
+| `session.list` | — | List all sessions |
 | `session.get` | `session_id` | Get full session detail |
-| `session.transcript` | `session_id`, `limit?`, `offset?` | Get paginated interaction transcript |
+
+### conversation.*
+
+| Command | Params | Description |
+|---|---|---|
+| `conversation.list` | `account_id?` | List discovered conversations from host storage and isolated account profiles |
+| `conversation.show` / `conversation.get` / `conversation.history` | `conversation_id`, `account_id?`, `limit?` | Inspect conversation metadata and history messages |
+| `conversation.copy` / `conversation.share` / `conversation.import` | `conversation_id`, `target_account_id`, `source_account_id?`, `overwrite?` | Copy/import a conversation into a target account profile |
 
 ### account.*
 
@@ -122,41 +131,55 @@ Subscription filters (all optional, combinable):
 | Command | Params | Description |
 |---|---|---|
 | `interaction.list_pending` | `session_id?` | List pending interactions awaiting human review |
-| `interaction.list` | `session_id?` | List all interactions (optionally filtered by session) |
-| `interaction.get` | `id` | Get interaction detail by ID |
-| `interaction.reply` / `interaction.resolve` | `id`, `approved?`, `allow?`, `response?` | Resolve a pending interaction (approve/deny or reply) |
-| `interaction.dismiss` | `id` | Dismiss a pending interaction |
+| `interaction.list` | `session_id?`, `state?` | List interactions (optionally filtered by session and state) |
+| `interaction.get` | `interaction_id` | Get interaction detail by ID |
+| `interaction.reply` / `interaction.resolve` | `interaction_id`, `decision?`, `response?`, `actor?` | Resolve a pending interaction (`allow`, `deny`, `require_human`, or reply text) |
+| `interaction.dismiss` | `interaction_id`, `actor?` | Dismiss a pending interaction |
 
 ### policy.*
 
 | Command | Params | Description |
 |---|---|---|
-| `policy.list` | `scope?` | List registered policy rules (optionally filtered by scope) |
-| `policy.get` | `id` | Get policy detail by ID |
-| `policy.upsert` / `policy.create` | `policy` or `name`, `scope`, `priority`, `conditions`, `decision` | Create or update a policy rule |
-| `policy.remove` / `policy.delete` | `id` | Remove a policy rule by ID |
-| `policy.test` | `tool_name`, `agent_type?`, `scope?` | Dry-run policy evaluation against input |
+| `policy.list` | `scope?` | List registered policy rules (optionally filtered by `"global"` or `"project:<id>"`) |
+| `policy.get` | `policy_id` | Get policy detail by ID |
+| `policy.upsert` / `policy.create` / `policy.update` | `policy_id?`, `name`, `scope`, `priority`, `conditions`, `decision`, `enabled?` | Create or update a policy rule |
+| `policy.remove` / `policy.delete` | `policy_id` | Remove a policy rule by ID |
+| `policy.test` | `tool_name?`, `agent_type?`, `project_id?` | Dry-run policy evaluation against input |
+
+### preset.*
+
+| Command | Params | Description |
+|---|---|---|
+| `preset.list` | — | List all saved session presets |
+| `preset.get` | `name` / `preset_id` | Get preset details by name or ID |
+| `preset.create` | `name`, `agent_type?`, `account?`, `account_tags?`, `project?`, `working_dir?`, `model?`, `execution_mode?`, `permission_mode?`, `sandbox?`, `system_instructions?`, `default_task?` | Create a new reusable session preset |
+| `preset.upsert` / `preset.update` | same as `preset.create` + `id?` | Create or update an existing preset |
+| `preset.remove` / `preset.delete` | `name` / `preset_id` | Remove a preset |
+
+### notification.*
+
+| Command | Params | Description |
+|---|---|---|
+| `notification.test` | `title?`, `body?` | Send a test OS desktop notification and fire enabled webhooks |
 
 ### audit.*
 
 | Command | Params | Description |
 |---|---|---|
-| `audit.list` / `audit.query` | `session_id?`, `interaction_id?`, `limit?` | Query immutable audit log entries |
+| `audit.list` / `audit.query` | `session_id?`, `limit?` | Query immutable audit log entries |
 
 ### events.*
 
 | Command | Params | Description |
 |---|---|---|
 | `events.subscribe` | `<filter>` | Open a subscription stream (see above) |
-| `events.query` | `<filter>`, `limit?`, `offset?` | Query historical events from the store |
-| `events.get` | `seq` | Get a single event by sequence number |
+| `events.query` | `session_id?`, `limit?` | Query historical events from the store |
 
 ### daemon.*
 
 | Command | Params | Description |
 |---|---|---|
-| `daemon.status` | — | Daemon version, uptime, event store seq, session counts |
-| `daemon.shutdown` | `reason?` | Request graceful daemon shutdown |
+| `daemon.status` | — | Daemon version, pid, status, and detected `sandbox_capabilities` |
 
 ---
 
@@ -348,7 +371,7 @@ operates normally.
 ## TUI / CLI as a first-party client
 
 The TUI and CLI are first-party clients of the Control API and use the same
-Unix socket transport as any external consumer. There is no privileged
+local IPC transport (Unix socket on Unix, Named Pipe on Windows) as any external consumer. There is no privileged
 in-process path. This means:
 
 - All TUI state is derived from the event stream.
@@ -373,31 +396,34 @@ The TUI provides a complete keyboard-driven navigation model with contextual hin
 
 #### View-Specific Hotkeys
 
+- **Global Presets**:
+  - `Shift+P` : Open Session Presets picker (`Enter` to launch, `a` to apply to Start Session form)
 - **Session Terminal View**:
-  - `Ctrl+Q` : Detach from session terminal view back to dashboard / sessions
+  - `Ctrl+Q` / `Ctrl+]` : Detach from session terminal view back to dashboard / sessions
   - `Esc` : Forwarded directly to agent PTY (cancels input or closes modal dialogs like Quota in agy)
-  - `PgUp` / `PgDn` or `↑` / `↓` : Scroll terminal history in ANSI virtual buffer
-  - `End` : Follow mode (auto-scroll to newest terminal output)
+  - `PgUp` / `PgDn` or `Shift+↑` / `Shift+↓` : Scroll terminal history in ANSI virtual buffer
+  - `Ctrl+F` : Toggle distraction-free fullscreen terminal
+  - `Ctrl+O` : Open URL & Hyperlink picker
   - `Ctrl+P` / `F1` : Open Agent Control Command Palette
 - **Sessions List**:
-  - `n` : Open Start Session Modal (account, tab directory completion, execution mode, permissions, model)
+  - `n` : Open Start Session Form (account, tab directory completion, execution mode, permissions, model, preset)
   - `s` : Steer selected session
   - `p` : Pause selected session (`Working / WaitingForHuman -> Paused`)
   - `Space` : Smart run / resume / restart selected session
   - `w` : Switch account modal (controlled hand-off with restart confirmation)
   - `x` : Open Stop Confirmation modal to gracefully stop session
+  - `d` / `Delete` : Remove session (with confirmation)
 - **Accounts Tab**:
-  - `a` : Add new account (browser OAuth loopback or token import)
-  - `d` : Delete selected account (refused if active sessions exist)
+  - `a` : Add new account (`agy` browser/link/import, or `Ctrl+O` for `claude` / `pty`)
+  - `d` / `Delete` : Delete selected account (refused if active sessions exist)
   - `s` : Set selected account as default
-  - `r` : Refresh account statuses
 - **Activity Stream**:
   - `/` : Open Event Filter modal (filter stream by event kind or session ID)
   - `c` : Clear active filter to view all events
 - **Settings View**:
-  - `↑` / `↓` : Navigate between 9 configuration sections
-  - `Enter` / `→` : Focus content panel
-  - `Esc` / `←` : Return focus to sidebar sections
+  - `↑` / `↓` : Navigate between 11 configuration sections
+  - `Enter` / `→` / `Tab` : Focus content panel
+  - `Esc` / `BackTab` : Return focus to sidebar sections
   - `a` : Add account or project
   - `d` : Delete account or project (with confirmation)
   - `s` : Set default account or project
@@ -406,26 +432,31 @@ The TUI provides a complete keyboard-driven navigation model with contextual hin
 
 ## User-Facing Launchers & CLI Layer
 
-Agent Control provides three CLI binaries:
+Agent Control provides four CLI binaries (`agentcontroll`, `agent-control`, `ac`, `agentcontrold`):
 
 ### 1. `agentcontroll` — Main Interactive Control Plane
 ```bash
-agentcontroll
-# or
-agent-control
+agentcontroll            # Launch interactive TUI (auto-starts daemon)
+agentcontroll init       # Guided onboarding wizard
+agentcontroll doctor     # System and account isolation diagnostics
 ```
-- Launches the unified Ratatui interactive dashboard showing AGENTS summary, ACCOUNTS statuses, and SESSIONS inventory. Antigravity accounts are added, switched, inspected, and removed from the TUI.
-
-- Global navigation shortcuts: `[Enter]` Open, `[A]` Add Account, `[N]` New Agent, `[S]` Sessions, `[Q]` Quit.
+- Also aliased as `agent-control`.
 
 ### 2. `ac` — Power-User / Automation CLI
 ```bash
-ac session <list|start|pause|resume|stop|steer|create>
-ac account <list|register|cooldown|reset>
-ac project <list|register>
-ac interaction <list|respond|dismiss>
-ac policy <list|add|remove>
-ac audit <list>
-ac events <query|tail|verify|replay>
+ac session <create|start|run|pause|resume|stop|remove|discover|list|get|steer|select-account|switch-account|snapshot|handoff>
+ac conversation <list|show|copy>
+ac account <register|list|availability|get|disable|enable|remove|add|add-claude|login>
+ac project <register|list|get|remove|workspaces>
+ac interaction <list-pending|list|get|reply|approve|deny|dismiss>
+ac policy <list|get|upsert|remove|test>
+ac preset <list|show|create|remove|run>
+ac notify test
+ac audit list
+ac events <query|subscribe|verify|replay>
+ac init
+ac web [--open]
+ac status
+ac doctor [--deep] [--json]
 ac tui
 ```

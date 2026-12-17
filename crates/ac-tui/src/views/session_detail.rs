@@ -14,6 +14,70 @@ use ratatui::{
 
 use crate::{app::App, terminal_buffer::TerminalBuffer, views::session_state_badge};
 
+pub fn detail_vertical_layout(fullscreen: bool, area: Rect) -> (u16, Rect, Rect, Rect, u16) {
+    let (header_h, footer_h) = if fullscreen || area.height < 3 {
+        (0, 0)
+    } else if area.height < 5 {
+        (1, 0)
+    } else {
+        (1, 1)
+    };
+    let chunks = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([
+            Constraint::Length(header_h),
+            Constraint::Min(1),
+            Constraint::Length(footer_h),
+        ])
+        .split(area);
+    (header_h, chunks[0], chunks[1], chunks[2], footer_h)
+}
+
+pub fn split_pane_chunks(term_area: Rect) -> [Rect; 3] {
+    let split = Layout::default()
+        .direction(Direction::Horizontal)
+        .constraints([
+            Constraint::Percentage(50),
+            Constraint::Length(1),
+            Constraint::Percentage(50),
+        ])
+        .split(term_area);
+    [split[0], split[1], split[2]]
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PaneGeometry {
+    pub session_id: ac_core::types::Id,
+    pub rect: Rect,
+}
+
+/// Compute the visible terminal pane rectangles (`[left]` or `[left, right]`) matching `render`.
+pub fn pane_geometries(app: &App, cols: u16, rows: u16) -> Vec<PaneGeometry> {
+    let Some(ref detail_id) = app.session_detail_id else {
+        return Vec::new();
+    };
+    let area = Rect::new(0, 0, cols.max(1), rows.max(1));
+    let (_, _, term_area, _, _) = detail_vertical_layout(app.fullscreen_terminal, area);
+    if let Some(ref split_id) = app.split_session_id {
+        let [left, _div, right] = split_pane_chunks(term_area);
+        vec![
+            PaneGeometry {
+                session_id: detail_id.clone(),
+                rect: left,
+            },
+            PaneGeometry {
+                session_id: split_id.clone(),
+                rect: right,
+            },
+        ]
+    } else {
+        vec![PaneGeometry {
+            session_id: detail_id.clone(),
+            rect: term_area,
+        }]
+    }
+}
+
 pub fn render(f: &mut Frame, app: &App, area: Rect) {
     if area.width == 0 || area.height == 0 {
         return;
@@ -32,24 +96,9 @@ pub fn render(f: &mut Frame, app: &App, area: Rect) {
     };
 
     // ── 3-Row Vertical Layout: Sleek 1-line Header, Full Terminal, Minimal 1-line Footer ──
-    let (header_h, footer_h) = if app.fullscreen_terminal {
-        (0, 0)
-    } else if area.height < 3 {
-        (0, 0)
-    } else if area.height < 5 {
-        (1, 0)
-    } else {
-        (1, 1)
-    };
-
-    let chunks = Layout::default()
-        .direction(Direction::Vertical)
-        .constraints([
-            Constraint::Length(header_h),
-            Constraint::Min(1),
-            Constraint::Length(footer_h),
-        ])
-        .split(area);
+    let (header_h, header_area, body_area, footer_area, footer_h) =
+        detail_vertical_layout(app.fullscreen_terminal, area);
+    let chunks = [header_area, body_area, footer_area];
 
     // ── 2. Full-Screen Dedicated Agent Terminal ─────────────────────────────
     let default_buf = TerminalBuffer::default();
@@ -131,11 +180,7 @@ pub fn render(f: &mut Frame, app: &App, area: Rect) {
         if let Some(cwd) = term_buf.cwd() {
             if chunks[0].width >= 80 {
                 let cwd_display = cwd.display().to_string();
-                let display_str = if cwd_display.len() > 30 {
-                    format!("…{}", &cwd_display[cwd_display.len().saturating_sub(29)..])
-                } else {
-                    cwd_display
-                };
+                let display_str = crate::app::truncate_chars_start(&cwd_display, 30, "…");
                 left_spans.push(Span::styled(" • ", Style::default().fg(Color::DarkGray)));
                 left_spans.push(Span::styled(
                     display_str,
@@ -161,14 +206,7 @@ pub fn render(f: &mut Frame, app: &App, area: Rect) {
     }
 
     if let Some(ref split_id) = app.split_session_id {
-        let split_chunks = Layout::default()
-            .direction(Direction::Horizontal)
-            .constraints([
-                Constraint::Percentage(50),
-                Constraint::Length(1),
-                Constraint::Percentage(50),
-            ])
-            .split(chunks[1]);
+        let split_chunks = split_pane_chunks(chunks[1]);
 
         // Left pane (primary session)
         render_single_terminal(f, app, term_buf, split_chunks[0], !app.split_focus_right);

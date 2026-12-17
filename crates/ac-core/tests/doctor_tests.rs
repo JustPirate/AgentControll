@@ -382,3 +382,254 @@ async fn test_doctor_keyring_isolation_check() {
         assert!(check.summary.contains("DBUS_SESSION_BUS_ADDRESS=disabled:"));
     }
 }
+
+#[tokio::test]
+async fn test_doctor_daemon_probe_against_live_ipc_and_error_response() {
+    use ac_core::adapter::CompositeAdapterFactory;
+    use ac_core::event_store::EventStore;
+    use ac_core::ipc::IpcServer;
+    use ac_core::platform::ipc::{split_stream, IpcListener};
+    use ac_core::session::manager::{SessionManager, SessionManagerHandle};
+    use ac_core::types::AgentEvent;
+    use std::time::Duration;
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    use tokio::sync::{broadcast, mpsc};
+
+    let tmp = tempdir().unwrap();
+    let sock_path = tmp.path().join("doctor_live.sock");
+
+    let store = EventStore::open_in_memory().unwrap();
+    let (event_tx, _) = broadcast::channel::<AgentEvent>(32);
+    let (cmd_tx, cmd_rx) = mpsc::channel(32);
+    let manager = SessionManager::new(
+        store,
+        cmd_rx,
+        event_tx.clone(),
+        3,
+        Box::new(CompositeAdapterFactory::new()),
+    );
+    let mgr_handle = SessionManagerHandle::new(cmd_tx);
+    tokio::spawn(async move { manager.run().await });
+
+    let server = IpcServer::bind(&sock_path, mgr_handle, event_tx).unwrap();
+    tokio::spawn(async move { server.run().await });
+    tokio::time::sleep(Duration::from_millis(40)).await;
+
+    let opts = DoctorOpts {
+        deep: false,
+        json: false,
+        config_dir: Some(tmp.path().join("config")),
+        data_dir: Some(tmp.path().join("data")),
+        cache_dir: Some(tmp.path().join("cache")),
+        home_dir: Some(tmp.path().join("home")),
+        socket_path: Some(sock_path.clone()),
+        agy_bin: None,
+    };
+    let (report, _) = Doctor::new(opts).execute().await;
+    let check = report
+        .checks
+        .iter()
+        .find(|c| c.id == "daemon.status")
+        .expect("daemon.status check missing");
+    assert!(check.status.is_pass(), "expected pass, got: {:?}", check);
+    assert!(
+        check.summary.contains(env!("CARGO_PKG_VERSION")),
+        "expected version in summary: {}",
+        check.summary
+    );
+    assert!(
+        check
+            .summary
+            .contains(&format!("pid {}", std::process::id())),
+        "expected pid in summary: {}",
+        check.summary
+    );
+
+    // Now test ok == false response from an IPC listener
+    let err_sock = tmp.path().join("doctor_err.sock");
+    let mut err_listener = IpcListener::bind(&err_sock).unwrap();
+    tokio::spawn(async move {
+        if let Ok(stream) = err_listener.accept().await {
+            let (r, mut w) = split_stream(stream);
+            let mut lines = BufReader::new(r).lines();
+            if let Ok(Some(req_line)) = lines.next_line().await {
+                let req_val: serde_json::Value = serde_json::from_str(&req_line).unwrap();
+                assert_eq!(req_val["v"], 1);
+                assert_eq!(req_val["cmd"], "daemon.status");
+                let err_resp = serde_json::json!({
+                    "v": 1,
+                    "id": req_val["id"],
+                    "ok": false,
+                    "error": { "code": "InternalError", "message": "simulated failure" }
+                });
+                let _ = w.write_all(format!("{}\n", err_resp).as_bytes()).await;
+                let _ = w.flush().await;
+            }
+        }
+    });
+    tokio::time::sleep(Duration::from_millis(30)).await;
+
+    let opts_err = DoctorOpts {
+        deep: false,
+        json: false,
+        config_dir: Some(tmp.path().join("config")),
+        data_dir: Some(tmp.path().join("data")),
+        cache_dir: Some(tmp.path().join("cache")),
+        home_dir: Some(tmp.path().join("home")),
+        socket_path: Some(err_sock),
+        agy_bin: None,
+    };
+    let (report_err, _) = Doctor::new(opts_err).execute().await;
+    let err_check = report_err
+        .checks
+        .iter()
+        .find(|c| c.id == "daemon.status")
+        .expect("daemon.status check missing");
+    assert!(
+        !err_check.status.is_pass(),
+        "ok=false must not pass: {:?}",
+        err_check
+    );
+    assert!(err_check.summary.contains("InternalError"));
+}
+
+#[tokio::test]
+async fn test_doctor_agy_credential_validation_and_v2_schema() {
+    let tmp = tempdir().unwrap();
+    let config_dir = tmp.path().join("config");
+    let data_dir = tmp.path().join("data");
+    let creds_dir = config_dir.join("credentials");
+    std::fs::create_dir_all(&creds_dir).unwrap();
+    std::fs::create_dir_all(&data_dir).unwrap();
+
+    let db_path = data_dir.join("accounts.db");
+    let store = AccountStore::open(&db_path).unwrap();
+    let mut mgr = AccountManager::new(store).unwrap();
+
+    // 1. Traversal / bad credential ref
+    let bad_ref = Account::new(
+        "Bad Ref".into(),
+        "agy".into(),
+        vec!["agy".into()],
+        "ref:agy:../../escape".into(),
+        2,
+        vec![],
+    );
+    let bad_ref_id = bad_ref.id.clone();
+    mgr.register(bad_ref).unwrap();
+
+    // 2. Broken v2 credential (missing credential_data.token)
+    let broken_v2 = Account::new(
+        "Broken V2".into(),
+        "agy".into(),
+        vec!["agy".into()],
+        "ref:agy:01BROKEN".into(),
+        2,
+        vec![],
+    );
+    let broken_v2_id = broken_v2.id.clone();
+    mgr.register(broken_v2).unwrap();
+    std::fs::write(
+        creds_dir.join("agy_01BROKEN.json"),
+        serde_json::json!({
+            "version": 2,
+            "credential_type": "antigravity_oauth",
+            "credential_data": {}
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    // 3. Legacy v1 file containing an auth code (must fail, never leak auth code)
+    let legacy_auth_code = Account::new(
+        "Legacy Code".into(),
+        "agy".into(),
+        vec!["agy".into()],
+        "ref:agy:01AUTHCODE".into(),
+        2,
+        vec![],
+    );
+    let legacy_code_id = legacy_auth_code.id.clone();
+    mgr.register(legacy_auth_code).unwrap();
+    std::fs::write(
+        creds_dir.join("agy_01AUTHCODE.json"),
+        serde_json::json!({
+            "id": "01AUTHCODE",
+            "label": "Legacy Code",
+            "token": "4/0A_SECRET_AUTH_CODE"
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    // 4. Legacy v1 file containing usable token (warns for migration, never leaks secret)
+    let legacy_usable = Account::new(
+        "Legacy Usable".into(),
+        "agy".into(),
+        vec!["agy".into()],
+        "ref:agy:01LEGACYOK".into(),
+        2,
+        vec![],
+    );
+    let legacy_usable_id = legacy_usable.id.clone();
+    mgr.register(legacy_usable).unwrap();
+    std::fs::write(
+        creds_dir.join("agy_01LEGACYOK.json"),
+        serde_json::json!({
+            "id": "01LEGACYOK",
+            "label": "Legacy Usable",
+            "token": serde_json::json!({
+                "token": {
+                    "access_token": "SUPER_SECRET_LEGACY_TOK",
+                    "refresh_token": "SUPER_SECRET_REFRESH"
+                }
+            }).to_string()
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    let opts = DoctorOpts {
+        deep: false,
+        json: false,
+        config_dir: Some(config_dir),
+        data_dir: Some(data_dir),
+        cache_dir: Some(tmp.path().join("cache")),
+        home_dir: Some(tmp.path().join("home")),
+        socket_path: Some(tmp.path().join("none.sock")),
+        agy_bin: None,
+    };
+    let (report, rendered) = Doctor::new(opts).execute().await;
+
+    let c_bad = report
+        .checks
+        .iter()
+        .find(|c| c.id == format!("credential.{}", bad_ref_id.0))
+        .unwrap();
+    assert!(c_bad.status.is_fail());
+
+    let c_broken = report
+        .checks
+        .iter()
+        .find(|c| c.id == format!("credential.{}", broken_v2_id.0))
+        .unwrap();
+    assert!(c_broken.status.is_fail());
+
+    let c_code = report
+        .checks
+        .iter()
+        .find(|c| c.id == format!("credential.{}", legacy_code_id.0))
+        .unwrap();
+    assert!(c_code.status.is_fail());
+
+    let c_legacy = report
+        .checks
+        .iter()
+        .find(|c| c.id == format!("credential.{}", legacy_usable_id.0))
+        .unwrap();
+    assert!(c_legacy.status.is_warn());
+
+    assert!(!rendered.contains("0A_SECRET_AUTH_CODE"));
+    assert!(!rendered.contains("SUPER_SECRET_LEGACY_TOK"));
+    assert!(!rendered.contains("SUPER_SECRET_REFRESH"));
+}

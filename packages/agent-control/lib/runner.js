@@ -16,15 +16,20 @@ async function runBinary(binaryName) {
       stdio: 'inherit',
     });
 
-    // Forward terminal resize signal (vital for TUI layout updates)
-    const onResize = () => {
-      if (child.pid && !child.killed) {
-        try {
-          child.kill('SIGWINCH');
-        } catch {}
-      }
-    };
-    process.on('SIGWINCH', onResize);
+    const isWindows = process.platform === 'win32';
+
+    // Forward terminal resize signal on POSIX (not supported on Windows)
+    let onResize = null;
+    if (!isWindows) {
+      onResize = () => {
+        if (child.pid && !child.killed) {
+          try {
+            child.kill('SIGWINCH');
+          } catch {}
+        }
+      };
+      process.on('SIGWINCH', onResize);
+    }
 
     // Forward termination signals
     const onSignal = (sig) => {
@@ -34,11 +39,21 @@ async function runBinary(binaryName) {
         } catch {}
       }
     };
-    process.on('SIGINT', () => onSignal('SIGINT'));
-    process.on('SIGTERM', () => onSignal('SIGTERM'));
+    const onSigInt = () => onSignal('SIGINT');
+    const onSigTerm = () => onSignal('SIGTERM');
+    process.on('SIGINT', onSigInt);
+    process.on('SIGTERM', onSigTerm);
+
+    const cleanupListeners = () => {
+      if (onResize) {
+        process.removeListener('SIGWINCH', onResize);
+      }
+      process.removeListener('SIGINT', onSigInt);
+      process.removeListener('SIGTERM', onSigTerm);
+    };
 
     child.on('close', (code, signal) => {
-      process.removeListener('SIGWINCH', onResize);
+      cleanupListeners();
       if (signal) {
         process.kill(process.pid, signal);
       } else {
@@ -47,6 +62,7 @@ async function runBinary(binaryName) {
     });
 
     child.on('error', (err) => {
+      cleanupListeners();
       console.error(`[agentcontroll] Failed to execute ${binaryName}: ${err.message}`);
       process.exit(1);
     });

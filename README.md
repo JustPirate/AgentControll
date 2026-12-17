@@ -5,10 +5,10 @@
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 [![Rust](https://img.shields.io/badge/Rust-1.80%2B-orange.svg)](https://www.rust-lang.org)
 [![NPM](https://img.shields.io/npm/v/agentcontroll.svg?style=flat&logo=npm)](https://www.npmjs.com/package/agentcontroll)
-[![Platform](https://img.shields.io/badge/Platform-Linux%20%7C%20macOS-brightgreen.svg)]()
-[![Status](https://img.shields.io/badge/Release-v1.0.13-success.svg)](CHANGELOG.md)
+[![Platform](https://img.shields.io/badge/Platform-Linux%20%7C%20macOS%20%7C%20Windows-brightgreen.svg)]()
+[![Status](https://img.shields.io/badge/Release-v1.1.0-success.svg)](CHANGELOG.md)
 
-> **Status:** Version 1.0.13. See the [release notes](CHANGELOG.md#113---2026-11-17) for this update.
+> **Status:** Version 1.1.0. See the [release notes](CHANGELOG.md#110---2026-12-15) for this update.
 
 ---
 
@@ -112,13 +112,22 @@ AgentControll solves this by operating as a unified local supervisor: it pools a
   - Complete Google OAuth login from the local browser, a shareable sign-in portal on another device, or a pasted redirect URL. The TUI can display a QR code for opening the portal on a phone or tablet.
 - **Selectable Terminal Themes:**
   - Choose from 13 built-in color palettes. The selected theme is applied throughout navigation, session views, settings, dialogs, and terminal UI panels.
-- **Profile & Credential Isolation:**
-  - Every account runs in a dedicated profile directory (`~/.config/agentcontrol/profiles/<account-id>/`), setting `HOME` to the profile, neutralizing desktop keyring D-Bus IPC (`DBUS_SESSION_BUS_ADDRESS="disabled:"`), and stripping ambient credentials from the environment.
+- **Profile & Credential Isolation (`agy` & `claude`):**
+  - Every Antigravity (`agy`) and Claude Code (`claude`) account runs in an isolated profile directory (`~/.config/agentcontrol/profiles/<account-id>/` on Unix, `%APPDATA%\agentcontrol\profiles\<account-id>\` on Windows), redirecting `HOME` (and `CLAUDE_CONFIG_DIR` for Claude), neutralizing desktop keyring D-Bus lookups (`DBUS_SESSION_BUS_ADDRESS="disabled:"` on Unix), and stripping ambient credentials from the environment.
+- **Guided Onboarding & Reusable Session Presets (`ac init`, `ac preset`):**
+  - `ac init` detects installed CLIs (`agy`, `claude`) and Linux sandboxing capabilities, initializes `config.toml`, `settings.json`, and starter presets, and guides account/project setup.
+  - `ac preset` and TUI `Shift+P` bundle agent type, account/tags, project, working directory, model, execution/permission modes, and sandbox policy into reusable one-command templates.
+- **Kernel-Enforced Filesystem & Network Sandboxing (`[sandbox]`):**
+  - On Linux, wraps spawned agent processes in `bubblewrap` (`bwrap`) or Linux Landlock LSM (`--internal-landlock-exec` / `pre_exec`) with strict workspace, temp, and active-profile scoping.
+- **Desktop Notifications & Signed Webhooks (`[notifications]`, `ac notify`):**
+  - Sends OS-native alerts (`notify-send`, `osascript`, Windows Toast) and HMAC-SHA256 signed JSON/Slack/Discord webhooks for `human_intervention_required`, `session_crashed`, and `quota_exhausted` events.
+- **Localhost Web Companion (`ac web`):**
+  - Embedded HTTP/WebSocket dashboard on `http://127.0.0.1:4243` providing daemon overview, session git diff inspection, token-protected RPC, and live event streaming.
 - **Automated Health & Isolation Diagnostics (`doctor`):**
   - Run `agentcontroll doctor` (or `ac doctor`) for instant, non-destructive verification of system compatibility, SQLite database integrity, file permissions, account profile isolation, ambient credential leaks, and external `agy` resolution.
-- **Dual Transport Control API:**
-  - POSIX Unix domain socket IPC (`0600` permissions) for local processes.
-  - Loopback WebSocket (`127.0.0.1:4242`) with token-based scopes (`read`, `write`, `admin`) for external tooling.
+- **Cross-Platform Transport Control API:**
+  - POSIX Unix domain socket (`0600` permissions) on Linux/macOS and Named Pipe (`\\.\pipe\agentcontroll`) on Windows for local CLI/TUI IPC.
+  - Loopback WebSocket (`127.0.0.1:4242`) and Web Companion (`127.0.0.1:4243`) with token-based scopes (`read`, `write`, `admin`) for external tooling.
 - **Policy Engine & Audit Trail:**
   - Declarative policy rules with a hardcoded never-auto-approve boundary (`sudo`, `rm`, `curl`, `git push --force`).
   - Append-only SQLite event store recording every state change, approval, and command.
@@ -139,7 +148,7 @@ AgentControll solves this by operating as a unified local supervisor: it pools a
 
 ### npm / NPX — Recommended
 
-The official npm package [`agentcontroll`](https://www.npmjs.com/package/agentcontroll) (v1.0.13) is the recommended distribution method for Linux and macOS. It requires Node.js (>= 18) and automatically fetches the prebuilt, SHA256-verified binary for your platform.
+The official npm package [`agentcontroll`](https://www.npmjs.com/package/agentcontroll) (v1.1.0) is the recommended distribution method for Linux, macOS, and Windows. It requires Node.js (>= 18) and automatically fetches the prebuilt, SHA256-verified binary for your platform.
 
 **Run immediately without global installation:**
 ```bash
@@ -176,29 +185,39 @@ Antigravity sessions. AgentControll does not own, install, or package `agy`.
 For Unix environments without Node.js or npm, install precompiled release binaries directly to `~/.local/bin` (or `/usr/local/bin` if run with root privileges):
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/JustPirate/AgentControll/main/install.sh | sh
+curl -fsSL https://raw.githubusercontent.com/vijaygovindBiju/AgentControll/main/install.sh | sh
 ```
 
 You can customize the installation using environment variables:
 ```bash
 # Specify target directory
-curl -fsSL https://raw.githubusercontent.com/JustPirate/AgentControll/main/install.sh | BIN_DIR=/usr/local/bin sh
+curl -fsSL https://raw.githubusercontent.com/vijaygovindBiju/AgentControll/main/install.sh | BIN_DIR=/usr/local/bin sh
 
 # Install a specific release version
-curl -fsSL https://raw.githubusercontent.com/JustPirate/AgentControll/main/install.sh | AGENTCONTROL_VERSION=1.0.13 sh
+curl -fsSL https://raw.githubusercontent.com/vijaygovindBiju/AgentControll/main/install.sh | AGENTCONTROL_VERSION=1.1.0 sh
 ```
 
 ---
 
-### Prebuilt Binaries (GitHub Releases)
+### Native Windows Installer (PowerShell)
 
-Download precompiled tarballs and checksums directly from [GitHub Releases](https://github.com/JustPirate/AgentControll/releases):
+Install precompiled Windows x64 binaries (`%LOCALAPPDATA%\agentcontrol\bin`) with mandatory SHA256 verification and automatic User `PATH` setup:
 
-1. Download the archive and checksum for your platform:
+```powershell
+irm https://raw.githubusercontent.com/vijaygovindBiju/AgentControll/main/install.ps1 | iex
+```
+
+---
+
+### Prebuilt Binaries & Packages (GitHub Releases)
+
+Download precompiled archives, `.msi` / `.deb` / `.rpm` packages, and checksums directly from [GitHub Releases](https://github.com/vijaygovindBiju/AgentControll/releases):
+
+1. Download the archive and checksums for your platform:
    ```bash
-# Example: Linux x86_64
-curl -LO https://github.com/JustPirate/AgentControll/releases/download/v1.0.13/agentcontroll-v1.0.13-x86_64-unknown-linux-gnu.tar.gz
-curl -LO https://github.com/JustPirate/AgentControll/releases/download/v1.0.13/SHA256SUMS
+   # Example: Linux x86_64
+   curl -LO https://github.com/vijaygovindBiju/AgentControll/releases/download/v1.1.0/agentcontroll-v1.1.0-x86_64-unknown-linux-gnu.tar.gz
+   curl -LO https://github.com/vijaygovindBiju/AgentControll/releases/download/v1.1.0/SHA256SUMS
    ```
 
 2. Verify integrity:
@@ -208,22 +227,23 @@ curl -LO https://github.com/JustPirate/AgentControll/releases/download/v1.0.13/S
 
 3. Extract binaries:
    ```bash
-tar -xzf agentcontroll-v1.0.13-x86_64-unknown-linux-gnu.tar.gz -C ~/.local/bin/
+   tar -xzf agentcontroll-v1.1.0-x86_64-unknown-linux-gnu.tar.gz -C ~/.local/bin/
    ```
 
-Available release archives:
-- `agentcontroll-v1.0.13-x86_64-unknown-linux-gnu.tar.gz` (Linux x86_64)
-- `agentcontroll-v1.0.13-x86_64-apple-darwin.tar.gz` (macOS Intel)
-- `agentcontroll-v1.0.13-aarch64-apple-darwin.tar.gz` (macOS Apple Silicon)
+Available release artifacts:
+- `agentcontroll-v1.1.0-x86_64-unknown-linux-gnu.tar.gz` (Linux x86_64) + `.deb` and `.rpm` packages
+- `agentcontroll-v1.1.0-x86_64-apple-darwin.tar.gz` (macOS Intel)
+- `agentcontroll-v1.1.0-aarch64-apple-darwin.tar.gz` (macOS Apple Silicon)
+- `agentcontroll-v1.1.0-x86_64-pc-windows-msvc.zip` & `agentcontroll-v1.1.0-x86_64-pc-windows-msvc.msi` (Windows x86_64)
 
 ---
 
 ### Build from Source
 
-Build directly from source using Cargo (Rust 1.75+ required):
+Build directly from source using Cargo (Rust 1.80+ required):
 
 ```bash
-git clone https://github.com/JustPirate/AgentControll.git
+git clone https://github.com/vijaygovindBiju/AgentControll.git
 cd AgentControll
 cargo build --release --workspace
 cp target/release/{agentcontroll,agent-control,agentcontrold,ac} ~/.local/bin/
@@ -239,22 +259,13 @@ AgentControll provides precompiled native release binaries for the following tar
 
 | Operating System | Architecture | Target Triple | Distribution Channels | Native Support Status |
 |:---|:---|:---|:---|:---|
-| **Linux** | `x86_64` (AMD64) | `x86_64-unknown-linux-gnu` | npm, Shell installer, GitHub Releases, Source | **Available** (Tier 1) |
-| **macOS** | `x86_64` (Intel) | `x86_64-apple-darwin` | npm, Shell installer, GitHub Releases, Source | **Available** |
-| **macOS** | `aarch64` (Apple Silicon M1–M4) | `aarch64-apple-darwin` | npm, Shell installer, GitHub Releases, Source | **Available** |
-| **Windows** | `x86_64` / `arm64` | — | Supported via **WSL2** (`npx agentcontroll`) | **Planned** (Native not yet available) |
+| **Linux** | `x86_64` (AMD64) | `x86_64-unknown-linux-gnu` | npm, Shell installer, `.deb`, `.rpm`, `PKGBUILD`, Releases, Source | **Available** (Tier 1) |
+| **macOS** | `x86_64` (Intel) | `x86_64-apple-darwin` | npm, Shell installer, Homebrew, Releases, Source | **Available** |
+| **macOS** | `aarch64` (Apple Silicon M1–M4) | `aarch64-apple-darwin` | npm, Shell installer, Homebrew, Releases, Source | **Available** |
+| **Windows** | `x86_64` (AMD64) | `x86_64-pc-windows-msvc` | npm, `install.ps1`, `.msi`, `.zip`, Releases, Source (plus WSL2) | **Available** |
 
 > [!NOTE]
-> **Windows Status & Requirements:** Native Windows support is **not implemented yet** and is planned for a future release once POSIX Unix domain sockets (`0600` permissions), IPC paths (`/run/user/...`), and POSIX process signals (`SIGSTOP`, `SIGCONT`, `SIGWINCH`) are abstracted.
->
-> Windows developers can run AgentControll today inside **WSL2** (Windows Subsystem for Linux):
-> ```powershell
-> wsl --install
-> ```
-> Inside your WSL2 distribution (e.g., Ubuntu/Debian), run:
-> ```bash
-> npx agentcontroll
-> ```
+> **Windows Notes:** Native Windows (`x86_64-pc-windows-msvc`) uses Windows Named Pipes (`\\.\pipe\agentcontroll`) for IPC, Windows ConPTY (`portable-pty`), and `%APPDATA%\agentcontrol\` / `%LOCALAPPDATA%\agentcontrol\` for configuration and data. Linux-only kernel sandboxing (`bubblewrap` / Landlock) is skipped automatically on Windows/macOS unless `strict = true`. WSL2 is also supported for Linux workflows.
 
 ---
 
@@ -277,9 +288,9 @@ For detailed adapter architecture, see [docs/AGENTS.md](docs/AGENTS.md) and [doc
 
 ```text
 ┌──────────────────────────────── Human Interfaces ────────────────────────────────┐
-│      Ratatui TUI (`agentcontroll` / `ac-tui`)    │      CLI (`ac`)              │
+│      Ratatui TUI (`agentcontroll` / `ac-tui`)    │   CLI (`ac`)  │  Web Companion  │
 └────────────────────────────────────────┬─────────────────────────────────────────┘
-                                         │ Control API (Unix Socket 0600 / Loopback WS)
+                                         │ Control API (Unix Socket / Named Pipe / Loopback WS)
 ┌────────────────────────────────────────▼─────────────────────────────────────────┐
 │                              Control Core (Daemon)                               │
 │                                                                                  │
@@ -315,21 +326,23 @@ For in-depth specifications, see:
 
 ## Quick Start & Usage
 
-### 1. Launch the Supervisor Dashboard
+### 1. Initialize & Launch the Supervisor Dashboard
 
 ```bash
+# Optional first-time onboarding wizard (configures sandbox, presets, project, account)
+ac init
+
+# Launch the interactive dashboard (auto-starts agentcontrold)
 agentcontroll
 ```
 
+### 2. Connect an Account (`agy` or `claude`)
 
-The daemon starts automatically in the background if not already active.
-
-### 2. Connect an Antigravity Account
-
-Press **`a`** in the TUI, or run:
+Press **`a`** in the TUI (Accounts/Dashboard) or run from the CLI:
 
 ```bash
-agentcontroll
+ac login --provider agy --name "Work Google"
+ac login --provider claude --name "Work Claude"
 ```
 
 - **Browser Login:** Opens your browser to complete Google OAuth sign-in.
@@ -338,11 +351,11 @@ agentcontroll
 
 ### 3. Launch an Agent Session
 
-Press **`n`** from the TUI to open the launcher modal:
-1. Select target agent (`antigravity`, `claude-code`).
+Press **`n`** from the TUI to open the **Start Session** modal (or **`Shift+P`** to launch from a saved preset):
+1. Select target agent (`agy`, `claude`, `pty`), or pick a preset.
 2. Type working directory with **`Tab`** completion.
 3. Select account, execution mode, and permission boundary.
-4. Press **Enter** on `[Launch Session]`.
+4. Press **Enter** on **`[ Start Session ]`**.
 
 For complete walkthrough, see [docs/QUICKSTART.md](docs/QUICKSTART.md).
 
@@ -356,7 +369,9 @@ Agent Control works out of the box with zero required configuration. To customiz
 # Path to SQLite database
 db_path = "~/.local/share/agentcontrol/events.db"
 
-# Path to Unix domain socket
+# Path to IPC endpoint (Unix domain socket on Unix, Named Pipe on Windows)
+# Unix default: $XDG_RUNTIME_DIR/agentcontrol.sock
+# Windows default: \\.\pipe\agentcontroll
 socket_path = "/run/user/1000/agentcontrol.sock"
 
 # Maximum restart attempts before marking a crashed session as Failed
@@ -365,9 +380,21 @@ max_restarts = 3
 # Daemon logging level
 log_level = "info"
 
-# WebSocket server (strictly loopback)
+# WebSocket & Web Companion servers (strictly loopback)
 ws_enabled = true
 ws_bind_addr = "127.0.0.1:4242"
+web_enabled = true
+web_bind_addr = "127.0.0.1:4243"
+
+[sandbox]
+enabled = false
+backend = "auto"        # auto | bubblewrap | landlock | off
+strict = false
+allow_network = true
+
+[notifications]
+desktop_enabled = true
+cooldown_secs = 10
 ```
 
 See [docs/CONFIGURATION.md](docs/CONFIGURATION.md) for full configuration reference and environment variables.
@@ -376,17 +403,16 @@ See [docs/CONFIGURATION.md](docs/CONFIGURATION.md) for full configuration refere
 
 ## Accounts & Authentication
 
-Agent Control treats provider accounts as first-class, rotatable resources. All authentication logic is centralized in `crates/ac-core/src/agy_auth.rs`.
+Agent Control treats provider accounts as first-class, rotatable resources. Antigravity authentication lives in `crates/ac-core/src/agy_auth.rs`, and Claude Code profile isolation lives in `crates/ac-core/src/claude_auth.rs`.
 
 ### Account Management
 
-Open `agentcontroll` and use the TUI account controls to add, switch, inspect,
-and remove Antigravity accounts.
+Open `agentcontroll` and use the TUI account controls (or `ac login --provider agy|claude`) to add, switch, inspect, and remove accounts.
 
 ### Isolation Model
 
-- **Zero Secret Exposure:** Credentials are stored in `0600` files at `~/.config/agentcontrol/credentials/agy_<id>.json`. The database and logs record only opaque references (`ref:antigravity:<id>`).
-- **Profile Redirection:** Antigravity runs with `HOME=~/.config/agentcontrol/profiles/<account-id>/`. Symlinks are created only for non-sensitive configurations (`.gitconfig`, `.ssh/`).
+- **Zero Secret Exposure:** Credentials are stored in `0600` files at `~/.config/agentcontrol/credentials/agy_<id>.json` and `claude_<id>.json` (or `%APPDATA%\agentcontrol\credentials\` on Windows). The database and logs record only opaque references (`ref:agy:<id>`, `ref:claude:<id>`).
+- **Profile Redirection:** Antigravity and Claude Code run with isolated profile homes (`~/.config/agentcontrol/profiles/<account-id>/`; `CLAUDE_CONFIG_DIR` for Claude). Ambient cloud/API keys are stripped and host D-Bus keyring lookups are disabled (`DBUS_SESSION_BUS_ADDRESS="disabled:"`).
 - **Controlled Hand-Off:** When an account hits quota exhaustion, Agent Control captures a safe task snapshot, gracefully terminates the old process, and starts a successor session under an alternate account.
 
 See [docs/ANTIGRAVITY_ACCOUNTS.md](docs/ANTIGRAVITY_ACCOUNTS.md) for full account documentation.
@@ -403,10 +429,10 @@ In the launch modal (`n`), typing in the **Working Directory** input and pressin
 ### Project Registry (`ac project`)
 ```bash
 # Register repository with shared directory execution
-ac project register --name api-service --repo /path/to/repo --workspace-policy shared
+ac project register --name api-service --repo-path /path/to/repo --workspace-policy shared
 
 # Register repository with isolated Git worktree per session
-ac project register --name core-lib --repo /path/to/repo --workspace-policy worktree-per-session --base-branch main
+ac project register --name core-lib --repo-path /path/to/repo --workspace-policy worktree_per_session
 ```
 
 ---
@@ -440,14 +466,16 @@ Configured per-session or globally in Settings:
 | **`Tab` / `Shift+Tab`** | Top Bar | Cycle forward / backward through tabs. |
 | **`Enter`** | Sessions | Attach to the full-screen virtual terminal of the selected session. |
 | **`Alt+S`** / **`Ctrl+\`** | Sessions | Toggle **Split View** to supervise two active sessions side-by-side. |
-| **`Tab`** | Split View | Switch focus between left and right split panes. |
-| **`Ctrl+P`** / **`F1`** | Global | Open **Command Palette** to search and trigger actions. |
+| **`Alt+W`** | Split View | Switch focus between left and right split panes. |
+| **`Ctrl+P`** / **`F1`** | Session Terminal | Open **Command Palette** to search and trigger actions. |
+| **`Shift+P`** | Global | Open **Session Presets** picker to launch or apply a preset. |
 | **`Esc`** | Attached PTY | Passed directly through to the agent child process. |
 | **`Ctrl+]`** / **`Ctrl+Q`** | Attached PTY | Detach from the session terminal back to the dashboard. |
-| **`n`** | Sessions / Agents | Open **Start Session Modal** (directory completion, account, mode). |
+| **`n`** | Dashboard / Sessions | Open **Start Session Modal** (directory completion, account, mode, preset). |
 | **`s`** | Sessions | Open **Steer Modal** to inject instructions into running agent. |
 | **`p`** | Sessions | **Pause** running agent process (`SIGSTOP`). |
-| **`r`** / **`c`** / **`Space`** | Sessions | **Resume** paused agent process (`SIGCONT`). |
+| **`Space`** | Sessions | **Resume / Run** selected session. |
+| **`r`** | Global | **Refresh** daemon state and sessions. |
 | **`x`** | Sessions | **Stop** agent process gracefully. |
 | **`d`** / **`Delete`** | Sessions | **Remove** stopped session from list (with confirmation). |
 | **`w`** | Sessions | Open **Switch Account Modal** (controlled hand-off). |
@@ -464,7 +492,7 @@ Configured per-session or globally in Settings:
 | **`Shift+Up` / `Shift+Down`** | Terminal Buffer | Scroll viewport up/down through scrollback history. |
 | **`PageUp` / `PageDown`** | Terminal Buffer | Page viewport up/down through scrollback history. |
 | **`/`** | Terminal Buffer | Open incremental scrollback regex search with match counts and `n`/`N` cycling. |
-| **`o`** | Terminal Buffer | Open interactive URL picker palette to copy (`c`) or open in browser (`Enter`). |
+| **`Ctrl+O`** / **`o`** | Terminal / Scrollback | Open interactive URL picker palette to copy (`y`) or open in browser (`Enter`). |
 | **`v`** | Terminal Buffer | Toggle keyboard visual selection mode (`y` to yank to clipboard). |
 | **Mouse Drag** | Terminal Buffer | Highlight text selection across cells with automatic edge autoscrolling. |
 | **`Ctrl+Shift+C`** / **OSC 52** | Terminal Selection | Copy active text selection or received OSC 52 sequence directly to system clipboard. |
@@ -534,10 +562,10 @@ Google agy reads $HOME/.gemini/antigravity-cli/antigravity-oauth-token
 | Issue | Cause | Resolution |
 |:---|:---|:---|
 | `Daemon: Disconnected` | Background daemon is not running. | Run `agentcontroll` (starts it automatically) or `agentcontrold &`. |
-| `Permission denied` on socket | Stale socket owned by different user. | Remove stale socket: `rm -f ~/.config/agentcontrol/agentcontrold.sock`. |
-| `No Antigravity credential saved` | Credential file deleted or expired. | Add an account from the AgentControll TUI (`ac login`). |
+| `Permission denied` on socket | Stale socket owned by different user. | Remove stale socket: `rm -f "${XDG_RUNTIME_DIR:-/tmp}/agentcontrol.sock"`. |
+| `No Antigravity credential saved` | Credential file deleted or expired. | Add an account from the AgentControll TUI or run `ac login`. |
 | `Account switching not working` | Old wrapper in `PATH` or ambient `GEMINI_API_KEY`. | Run `agentcontroll doctor` to identify the shadowing binary or ambient key. |
-| `Windows unsupported` | Windows requires POSIX sockets and PTY. | Run inside WSL2 (`wsl --install`), then run `npx agentcontroll`. |
+| `Windows Named Pipe / ConPTY` | Antivirus or missing terminal capabilities. | Ensure `\\.\pipe\agentcontroll` is accessible or run `ac doctor` in PowerShell / WSL2. |
 | `Session hanging` | Legacy PTY back-pressure deadlock. | Fixed via burst buffers, non-blocking `try_send`, and 512-item queues. |
 
 See [docs/INSTALL.md#troubleshooting](docs/INSTALL.md#troubleshooting) and [docs/ANTIGRAVITY_ACCOUNTS.md](docs/ANTIGRAVITY_ACCOUNTS.md) for more details.
@@ -587,10 +615,8 @@ For test principles and categories, see [docs/TESTING.md](docs/TESTING.md).
 ## Roadmap
 
 - [x] **v1.0.0 Core Platform:** Complete supervisor daemon, SQLite event store, PTY terminal emulation, and multi-account hand-off.
-- [ ] **v1.1.0 Presets & Claude Sandbox:** Reusable session presets, Claude Code multi-account profile isolation, and OpenTelemetry metrics export.
-- [ ] **v1.2.0 Linux Sandboxing:** Kernel-enforced filesystem sandboxing via Linux Landlock / bubblewrap, and webhook notification triggers.
-- [ ] **v1.3.0 Windows Native Support:** Abstract POSIX domain sockets and process signals for native Windows execution.
-- [ ] **v2.0.0 Distributed Clusters:** Remote agent execution over encrypted mTLS tunnels and localhost web companion.
+- [x] **v1.1.0 Production Readiness, Presets, Sandboxing & Windows:** Guided `ac init`, reusable session presets (`ac preset`), Claude Code multi-account profile isolation, Linux Landlock & `bubblewrap` kernel sandboxing, desktop notifications & signed webhooks (`ac notify`), Localhost Web Companion (`ac web`), and native Windows support (`x86_64-pc-windows-msvc`, Named Pipes, `install.ps1`, `.msi`).
+- [ ] **Future Releases:** OpenTelemetry / Prometheus metrics export, dynamic subprocess adapter plugins, and remote multi-node mTLS cluster execution.
 
 See [docs/ROADMAP.md](docs/ROADMAP.md) for the complete roadmap.
 

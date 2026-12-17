@@ -400,7 +400,7 @@ Both integrations are documented in [`API_CHANGELOG.md`](API_CHANGELOG.md) and [
 
 ```
 TUI Client (crates/ac-tui)
-  │ connects to Unix socket: /tmp/agentcontrold.sock
+  │ connects to IPC endpoint ($XDG_RUNTIME_DIR/agentcontrol.sock on Unix, \\.\pipe\agentcontroll on Windows)
   ├─ queries initial state: session.list, account.list, project.list, interaction.list, events.query
   │
   ├─ opens persistent event stream:
@@ -440,8 +440,8 @@ User Terminal
   │ agentcontroll
   ▼
 Ratatui TUI (crates/ac-tui)
-  ├─ checks / starts daemon process (setsid detached)
-  ├─ connects to Control API IPC socket
+  ├─ checks / starts daemon process (detached background process)
+  ├─ connects to Control API IPC endpoint (Unix socket / Windows Named Pipe)
   ├─ queries accounts for agent_type "agy" | "antigravity"
   │
   ├─ [Account Selection]:

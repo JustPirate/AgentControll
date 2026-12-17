@@ -554,10 +554,10 @@ async fn multiple_pending_interactions_session_stays_waiting_until_all_resolved(
 #[tokio::test]
 async fn ipc_policy_and_interaction_roundtrip() {
     use ac_core::ipc::IpcServer;
+    use ac_core::platform::ipc::{split_stream, IpcStream};
     use ac_core::types::{ApiRequest, ApiResponse};
     use serde_json::json;
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-    use tokio::net::UnixStream;
 
     let temp_dir = tempfile::tempdir().unwrap();
     let socket_path = temp_dir.path().join("test_phase3.sock");
@@ -595,8 +595,8 @@ async fn ipc_policy_and_interaction_roundtrip() {
     tokio::time::sleep(Duration::from_millis(50)).await;
 
     // Connect client
-    let stream = UnixStream::connect(&socket_path).await.unwrap();
-    let (read_half, mut write_half) = stream.into_split();
+    let stream = IpcStream::connect(&socket_path).await.unwrap();
+    let (read_half, mut write_half) = split_stream(stream);
     let mut reader = BufReader::new(read_half).lines();
 
     // 1. Create a policy rule via IPC
@@ -750,4 +750,137 @@ async fn ipc_policy_and_interaction_roundtrip() {
     let resp_line = reader.next_line().await.unwrap().unwrap();
     let resp: ApiResponse = serde_json::from_str(&resp_line).unwrap();
     assert!(resp.ok);
+}
+
+#[tokio::test]
+async fn ipc_rejects_invalid_policy_interaction_project_and_missing_session_params() {
+    use ac_core::ipc::IpcServer;
+    use ac_core::platform::ipc::{split_stream, IpcStream};
+    use ac_core::project_registry::{ProjectRegistry, ProjectRegistryHandle, ProjectStore};
+    use ac_core::types::{ApiRequest, ApiResponse};
+    use serde_json::json;
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+    let temp_dir = tempfile::tempdir().unwrap();
+    let socket_path = temp_dir.path().join("test_ipc_validation.sock");
+
+    let store = EventStore::open_in_memory().unwrap();
+    let hub_handle = make_test_hub();
+    let proj_reg = ProjectRegistry::new(ProjectStore::open_in_memory().unwrap()).unwrap();
+    let proj_handle = ProjectRegistryHandle::new(proj_reg);
+
+    let (cmd_tx, cmd_rx) = mpsc::channel(64);
+    let (event_tx, _event_rx) = broadcast::channel(64);
+    let manager = SessionManager::new(
+        store,
+        cmd_rx,
+        event_tx.clone(),
+        3,
+        Box::new(MockAdapterFactory::always(vec![ScriptedEvent::immediate(
+            AdapterEvent::Ready,
+        )])),
+    )
+    .with_interaction_hub(hub_handle.clone())
+    .with_project_registry_handle(proj_handle.clone());
+    tokio::spawn(async move { manager.run().await });
+
+    let mgr_handle = SessionManagerHandle::new(cmd_tx);
+    let server = IpcServer::bind(&socket_path, mgr_handle, event_tx)
+        .unwrap()
+        .with_interaction_hub(hub_handle)
+        .with_project_registry(proj_handle);
+    tokio::spawn(async move { server.run().await });
+    tokio::time::sleep(Duration::from_millis(40)).await;
+
+    let stream = IpcStream::connect(&socket_path).await.unwrap();
+    let (read_half, mut write_half) = split_stream(stream);
+    let mut reader = BufReader::new(read_half).lines();
+
+    async fn call(
+        write_half: &mut ac_core::platform::ipc::IpcWriteHalf,
+        reader: &mut tokio::io::Lines<BufReader<ac_core::platform::ipc::IpcReadHalf>>,
+        cmd: &str,
+        params: serde_json::Value,
+    ) -> ApiResponse {
+        let req = ApiRequest {
+            v: 1,
+            id: "val-test".into(),
+            cmd: cmd.into(),
+            params,
+        };
+        write_half
+            .write_all(format!("{}\n", serde_json::to_string(&req).unwrap()).as_bytes())
+            .await
+            .unwrap();
+        let line = reader.next_line().await.unwrap().unwrap();
+        serde_json::from_str(&line).unwrap()
+    }
+
+    // 1. project.register with invalid workspace_policy -> ValidationError
+    let r = call(
+        &mut write_half,
+        &mut reader,
+        "project.register",
+        json!({ "name": "p", "repo_path": temp_dir.path().display().to_string(), "workspace_policy": "bogus" }),
+    )
+    .await;
+    assert!(!r.ok);
+    assert_eq!(r.error.unwrap().code, "ValidationError");
+
+    // 2. interaction.reply with invalid decision -> ValidationError
+    let r = call(
+        &mut write_half,
+        &mut reader,
+        "interaction.reply",
+        json!({ "interaction_id": "nonexistent", "decision": "maybe" }),
+    )
+    .await;
+    assert!(!r.ok);
+    assert_eq!(r.error.unwrap().code, "ValidationError");
+
+    // 3. policy.list with invalid scope -> ValidationError
+    let r = call(
+        &mut write_half,
+        &mut reader,
+        "policy.list",
+        json!({ "scope": "team:foo" }),
+    )
+    .await;
+    assert!(!r.ok);
+    assert_eq!(r.error.unwrap().code, "ValidationError");
+
+    // 4. policy.upsert with invalid scope, decision, or conditions -> ValidationError
+    for params in [
+        json!({ "name": "bad-scope", "scope": "invalid", "decision": "allow" }),
+        json!({ "name": "bad-dec", "scope": "global", "decision": "approve" }),
+        json!({ "name": "bad-conds", "scope": "global", "decision": "allow", "conditions": "not-array" }),
+        json!({ "name": "bad-cond-item", "scope": "global", "decision": "allow", "conditions": [{"bogus": true}] }),
+    ] {
+        let r = call(&mut write_half, &mut reader, "policy.upsert", params).await;
+        assert!(!r.ok);
+        assert_eq!(r.error.unwrap().code, "ValidationError");
+    }
+
+    // 5. session.start / pause / stop on unknown session_id -> NotFound (not InvalidState)
+    for cmd in [
+        "session.start",
+        "session.pause",
+        "session.resume",
+        "session.stop",
+    ] {
+        let r = call(
+            &mut write_half,
+            &mut reader,
+            cmd,
+            json!({ "session_id": "missing-sid" }),
+        )
+        .await;
+        assert!(!r.ok);
+        assert_eq!(r.error.unwrap().code, "NotFound", "for cmd {cmd}");
+    }
+
+    // 6. daemon.status includes pid
+    let r = call(&mut write_half, &mut reader, "daemon.status", json!({})).await;
+    assert!(r.ok);
+    assert_eq!(r.result.unwrap()["pid"], json!(std::process::id()));
 }

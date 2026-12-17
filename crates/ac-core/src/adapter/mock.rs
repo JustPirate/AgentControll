@@ -80,22 +80,16 @@ pub fn crash_script() -> MockScript {
 /// Panics in tests if more sessions are created than scripts provided.
 pub struct MockAdapterFactory {
     scripts: std::collections::VecDeque<MockScript>,
+    always_script: Option<MockScript>,
     capabilities: Option<crate::types::ProviderCapabilities>,
 }
 
 impl MockAdapterFactory {
     /// Create a factory that returns the same script for every session.
     pub fn always(script: MockScript) -> Self {
-        // We store many copies since VecDeque pops front
         Self {
-            scripts: std::collections::VecDeque::from(vec![
-                script.clone(),
-                script.clone(),
-                script.clone(),
-                script.clone(),
-                script.clone(),
-                script,
-            ]),
+            scripts: std::collections::VecDeque::new(),
+            always_script: Some(script),
             capabilities: None,
         }
     }
@@ -104,6 +98,7 @@ impl MockAdapterFactory {
     pub fn sequence(scripts: Vec<MockScript>) -> Self {
         Self {
             scripts: std::collections::VecDeque::from(scripts),
+            always_script: None,
             capabilities: None,
         }
     }
@@ -133,6 +128,7 @@ impl AdapterFactory for MockAdapterFactory {
         let script = self
             .scripts
             .pop_front()
+            .or_else(|| self.always_script.clone())
             .ok_or_else(|| anyhow::anyhow!("MockAdapterFactory: no more scripts"))?;
 
         let (cmd_tx, cmd_rx) = mpsc::channel(16);
@@ -204,5 +200,19 @@ mod tests {
 
         let event = rx.recv().await.unwrap();
         assert!(matches!(event, AdapterEvent::StartFailed { .. }));
+    }
+
+    #[tokio::test]
+    async fn always_factory_creates_more_than_six_sessions() {
+        let mut factory = MockAdapterFactory::always(default_script());
+        let mut handles = Vec::new();
+        for _ in 0..10 {
+            let (tx, _rx) = mpsc::channel(8);
+            let h = factory
+                .create_simple(Id::new(), "many".into(), "mock".into(), tx)
+                .unwrap();
+            handles.push(h);
+        }
+        assert_eq!(handles.len(), 10);
     }
 }

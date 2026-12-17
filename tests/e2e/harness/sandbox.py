@@ -216,7 +216,8 @@ class Sandbox:
             f'log_level = "info"\n'
             f'ws_enabled = {"true" if ws_enabled else "false"}\n'
             f'ws_bind_addr = "{self.ws_bind_addr}"\n'
-            f'ws_auth_token_path = "{self.ws_tokens_path}"\n',
+            f'ws_auth_token_path = "{self.ws_tokens_path}"\n'
+            f'web_enabled = false\n',
             encoding="utf-8",
         )
         os.chmod(self.config_path, 0o600)

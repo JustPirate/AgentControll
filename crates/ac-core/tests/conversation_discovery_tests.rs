@@ -223,7 +223,7 @@ fn test_1_discover_inside_ac_profile() {
     assert_eq!(item.title, "Profile Task");
     assert_eq!(item.preview, "Preview of internal conversation");
     assert_eq!(item.step_count, 7);
-    assert_eq!(item.is_external, false);
+    assert!(!item.is_external);
     assert_eq!(item.account_id, Some(account_id));
     assert_eq!(item.workspace_path, Some(ws_dir.display().to_string()));
 }
@@ -253,7 +253,7 @@ fn test_2_discover_outside_ac_host() {
     let item = &discovered[0];
     assert_eq!(item.conversation_id, conv_id);
     assert_eq!(item.title, "External CLI Run");
-    assert_eq!(item.is_external, true);
+    assert!(item.is_external);
     assert_eq!(item.account_id, None);
     assert_eq!(item.workspace_path, Some(ws_dir.display().to_string()));
 }
@@ -311,9 +311,11 @@ fn test_3_resume_externally_created_conversation_linking_and_flags() {
     assert_eq!(host_count, 1, "host summary index remains intact");
 
     // Verify launch options CLI builder emits --conversation flag
-    let mut opts = AgyLaunchOptions::default();
-    opts.conversation_id = Some(conv_id.to_string());
-    opts.working_dir = Some("/tmp/work".to_string());
+    let opts = AgyLaunchOptions {
+        conversation_id: Some(conv_id.to_string()),
+        working_dir: Some("/tmp/work".to_string()),
+        ..Default::default()
+    };
     let args = opts.args();
     assert!(args.contains(&"--conversation".to_string()));
     assert!(args.contains(&conv_id.to_string()));
@@ -518,8 +520,10 @@ async fn test_9_failed_resume_does_not_silently_launch_replacement() {
     let handle = create_spawned_manager(event_store, Some(host_gemini), Some(empty_profiles));
 
     // Create a session configured with a missing conversation_id
-    let mut launch = AgyLaunchOptions::default();
-    launch.conversation_id = Some(missing_conv_id.to_string());
+    let launch = AgyLaunchOptions {
+        conversation_id: Some(missing_conv_id.to_string()),
+        ..Default::default()
+    };
     let session_id = handle
         .create_with_launch(
             "Missing resume task".to_string(),
@@ -624,7 +628,7 @@ fn test_10_session_lifecycle_compatibility() {
     );
 
     assert_eq!(session.id, conv_id);
-    assert_eq!(session.is_external, true);
+    assert!(session.is_external);
 }
 
 #[tokio::test]
@@ -750,16 +754,29 @@ async fn test_15_ipc_session_run_alias_and_top_level_conversation() {
         }),
     };
     let resp_create = dispatch_request(&req_create, &mgr, &None, &None, &None, &None, None).await;
-    assert!(resp_create.ok, "Expected ok response, got: {:?}", resp_create);
-    let session_id = resp_create.result.unwrap()["session_id"].as_str().unwrap().to_string();
+    assert!(
+        resp_create.ok,
+        "Expected ok response, got: {:?}",
+        resp_create
+    );
+    let session_id = resp_create.result.unwrap()["session_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
 
     let session = mgr.get(Id(session_id.clone())).await.unwrap().unwrap();
     assert_eq!(
-        session.launch.as_ref().and_then(|l| l.conversation_id.as_deref()),
+        session
+            .launch
+            .as_ref()
+            .and_then(|l| l.conversation_id.as_deref()),
         Some("test-conv-1234")
     );
     assert_eq!(
-        session.launch.as_ref().and_then(|l| l.working_dir.as_deref()),
+        session
+            .launch
+            .as_ref()
+            .and_then(|l| l.working_dir.as_deref()),
         Some(work_str.as_str())
     );
 
@@ -806,11 +823,17 @@ async fn test_15_ipc_session_run_alias_and_top_level_conversation() {
     };
     let resp_run = dispatch_request(&req_run, &mgr, &None, &None, &None, &None, None).await;
     assert!(resp_run.ok, "Expected ok response, got: {:?}", resp_run);
-    let run_session_id = resp_run.result.unwrap()["session_id"].as_str().unwrap().to_string();
+    let run_session_id = resp_run.result.unwrap()["session_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
 
     let run_session = mgr.get(Id(run_session_id.clone())).await.unwrap().unwrap();
     assert_eq!(
-        run_session.launch.as_ref().and_then(|l| l.conversation_id.as_deref()),
+        run_session
+            .launch
+            .as_ref()
+            .and_then(|l| l.conversation_id.as_deref()),
         Some(conv_id)
     );
     assert_eq!(run_session.state, SessionState::Working);
@@ -836,7 +859,10 @@ async fn test_16_ipc_session_resume_stopped_session() {
     };
     let resp_run = dispatch_request(&req_run, &mgr, &None, &None, &None, &None, None).await;
     assert!(resp_run.ok);
-    let sid = resp_run.result.unwrap()["session_id"].as_str().unwrap().to_string();
+    let sid = resp_run.result.unwrap()["session_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
 
     // Stop
     let req_stop = ApiRequest {
@@ -859,7 +885,11 @@ async fn test_16_ipc_session_resume_stopped_session() {
         params: json!({ "session_id": sid }),
     };
     let resp_resume = dispatch_request(&req_resume, &mgr, &None, &None, &None, &None, None).await;
-    assert!(resp_resume.ok, "Expected ok response, got: {:?}", resp_resume);
+    assert!(
+        resp_resume.ok,
+        "Expected ok response, got: {:?}",
+        resp_resume
+    );
 
     let resumed_session = mgr.get(Id(sid)).await.unwrap().unwrap();
     assert_eq!(resumed_session.state, SessionState::Working);
@@ -994,7 +1024,11 @@ fn test_17_wal_backup_fts_parents_brain_annotations_and_zero_credential_leakage(
 
     // 4. Create annotations/<cid>.pbtxt regular file
     fs::create_dir_all(src_agy.join("annotations")).unwrap();
-    fs::write(src_agy.join("annotations").join(format!("{cid}.pbtxt")), "step: 1\n").unwrap();
+    fs::write(
+        src_agy.join("annotations").join(format!("{cid}.pbtxt")),
+        "step: 1\n",
+    )
+    .unwrap();
 
     // Execute import
     let res = import_conversation_to_profile(
@@ -1022,7 +1056,10 @@ fn test_17_wal_backup_fts_parents_brain_annotations_and_zero_credential_leakage(
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        assert_eq!(fs::metadata(&dst_db).unwrap().permissions().mode() & 0o777, 0o600);
+        assert_eq!(
+            fs::metadata(&dst_db).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
         assert_eq!(
             fs::metadata(dst_agy.join("conversation_summaries.db"))
                 .unwrap()
@@ -1238,7 +1275,11 @@ fn test_18_read_conversation_history_fts_and_brain_fallback_and_limit() {
 
     // 2. Brain transcript fallback (no FTS rows for brain_cid)
     let brain_cid = "conv-brain-hist";
-    create_valid_conv_db(&agy_dir.join("conversations").join(format!("{brain_cid}.db")));
+    create_valid_conv_db(
+        &agy_dir
+            .join("conversations")
+            .join(format!("{brain_cid}.db")),
+    );
     create_mock_summaries(
         &agy_dir.join("conversation_summaries.db"),
         brain_cid,
@@ -1569,7 +1610,9 @@ async fn test_19_ipc_conversation_list_show_share_and_session_source_account() {
         .to_string();
     let sess = session_mgr.get(Id(sid)).await.unwrap().unwrap();
     assert_eq!(
-        sess.launch.as_ref().and_then(|l| l.source_account_id.as_ref()),
+        sess.launch
+            .as_ref()
+            .and_then(|l| l.source_account_id.as_ref()),
         Some(&a1_id)
     );
 }
@@ -1682,9 +1725,11 @@ async fn test_20_handoff_preflight_imports_conversation_and_preserves_predecesso
     create_valid_conv_db(&a_agy.join("conversations").join(format!("{cid}.db")));
     fs::write(a_agy.join("antigravity-oauth-token"), "TOKEN_A").unwrap();
 
-    let mut launch = AgyLaunchOptions::default();
-    launch.conversation_id = Some(cid.into());
-    launch.working_dir = Some(work_dir.display().to_string());
+    let launch = AgyLaunchOptions {
+        conversation_id: Some(cid.into()),
+        working_dir: Some(work_dir.display().to_string()),
+        ..Default::default()
+    };
 
     let sid_a = handle
         .create_with_launch(
@@ -1699,13 +1744,19 @@ async fn test_20_handoff_preflight_imports_conversation_and_preserves_predecesso
     handle.start(sid_a.clone()).await.unwrap();
 
     // Handoff A -> B succeeds and imports conversation into B via preflight
-    let sid_b = handle.handoff(sid_a.clone(), Some(acct_b.clone())).await.unwrap();
+    let sid_b = handle
+        .handoff(sid_a.clone(), Some(acct_b.clone()))
+        .await
+        .unwrap();
     let sess_a = handle.get(sid_a).await.unwrap().unwrap();
     let sess_b = handle.get(sid_b.clone()).await.unwrap().unwrap();
     assert_eq!(sess_a.state, SessionState::HandedOff);
     assert_eq!(sess_b.state, SessionState::Working);
     assert_eq!(
-        sess_b.launch.as_ref().and_then(|l| l.source_account_id.as_ref()),
+        sess_b
+            .launch
+            .as_ref()
+            .and_then(|l| l.source_account_id.as_ref()),
         Some(&acct_a)
     );
     let b_agy = ac_core::agy_auth::profile_dir(&acct_b)
@@ -1925,7 +1976,13 @@ async fn test_22_session_run_failure_does_not_leak_idle_session_or_capacity() {
         "failed session.run must clean up Idle sessions, found: {:?}",
         sessions
     );
-    let active_count = acct_handle.0.lock().unwrap().get(&cap2_id).unwrap().active_session_count;
+    let active_count = acct_handle
+        .0
+        .lock()
+        .unwrap()
+        .get(&cap2_id)
+        .unwrap()
+        .active_session_count;
     assert_eq!(active_count, 0, "active_session_count must not leak");
 
     // Now seed a valid conversation and run two valid sessions up to cap=2
@@ -1960,7 +2017,13 @@ async fn test_22_session_run_failure_does_not_leak_idle_session_or_capacity() {
         assert!(ok_resp.ok, "valid session.run {i} failed: {:?}", ok_resp);
     }
     assert_eq!(
-        acct_handle.0.lock().unwrap().get(&cap2_id).unwrap().active_session_count,
+        acct_handle
+            .0
+            .lock()
+            .unwrap()
+            .get(&cap2_id)
+            .unwrap()
+            .active_session_count,
         2
     );
 }
@@ -2156,8 +2219,10 @@ async fn test_24_validation_trim_autoresolve_order_and_ipc_null_fallback() {
     fs::create_dir_all(&work_dir).unwrap();
 
     // 1. AgyLaunchOptions::validate rejects control characters (including \0) in source_account_id
-    let mut bad_opts = AgyLaunchOptions::default();
-    bad_opts.source_account_id = Some(Id("acct\0bad".into()));
+    let bad_opts = AgyLaunchOptions {
+        source_account_id: Some(Id("acct\0bad".into())),
+        ..Default::default()
+    };
     assert!(bad_opts.validate().is_err());
 
     // 2. link_conversation_to_profile trims whitespace consistently
@@ -2180,8 +2245,7 @@ async fn test_24_validation_trim_autoresolve_order_and_ipc_null_fallback() {
     );
     let trim_target = Id("acct-trim-target".into());
     let linked =
-        link_conversation_to_profile(&trim_target, "  conv-ws-trim  ", Some(&host_gemini))
-            .unwrap();
+        link_conversation_to_profile(&trim_target, "  conv-ws-trim  ", Some(&host_gemini)).unwrap();
     assert!(linked.is_file());
     assert_eq!(
         linked.file_name().and_then(|n| n.to_str()),
@@ -2225,9 +2289,14 @@ async fn test_24_validation_trim_autoresolve_order_and_ipc_null_fallback() {
     assert!(!hit.is_external);
     assert_eq!(hit.account_id, Some(src_prof_id.clone()));
 
-    let hist =
-        read_conversation_history(dup_cid, None, Some(&host_gemini), Some(&profiles_base), None)
-            .unwrap();
+    let hist = read_conversation_history(
+        dup_cid,
+        None,
+        Some(&host_gemini),
+        Some(&profiles_base),
+        None,
+    )
+    .unwrap();
     assert!(!hist.is_external);
     assert_eq!(hist.source_account_id, Some(src_prof_id.clone()));
     assert_eq!(hist.title, "Profile Version");
@@ -2417,11 +2486,17 @@ fn preflight_agy_imports_from_host_and_explicit_source_without_symlinks_or_creds
     // 1. Host conversation -> imported into target profile on preflight
     let host_cid = "conv-host-001";
     let host_agy = env.path().join("home/.gemini/antigravity-cli");
-    create_valid_conv_db(&host_agy.join("conversations").join(format!("{host_cid}.db")));
+    create_valid_conv_db(
+        &host_agy
+            .join("conversations")
+            .join(format!("{host_cid}.db")),
+    );
     fs::write(host_agy.join("antigravity-oauth-token"), "HOST_SECRET").unwrap();
 
-    let mut opts_host = AgyLaunchOptions::default();
-    opts_host.conversation_id = Some(host_cid.into());
+    let opts_host = AgyLaunchOptions {
+        conversation_id: Some(host_cid.into()),
+        ..Default::default()
+    };
     let mut ctx_host = SessionContext::new(Id::new(), "resume host".into(), "agy".into())
         .with_account(target_id.clone(), target_cref.clone());
     ctx_host.agent_config = Some(serde_json::to_value(&opts_host).unwrap());
@@ -2430,7 +2505,9 @@ fn preflight_agy_imports_from_host_and_explicit_source_without_symlinks_or_creds
     let target_agy = ac_core::agy_auth::profile_dir(&target_id)
         .unwrap()
         .join(".gemini/antigravity-cli");
-    let target_host_db = target_agy.join("conversations").join(format!("{host_cid}.db"));
+    let target_host_db = target_agy
+        .join("conversations")
+        .join(format!("{host_cid}.db"));
     assert!(target_host_db.is_file());
     assert!(!target_host_db
         .symlink_metadata()
@@ -2447,15 +2524,19 @@ fn preflight_agy_imports_from_host_and_explicit_source_without_symlinks_or_creds
     create_valid_conv_db(&src_agy.join("conversations").join(format!("{src_cid}.db")));
     fs::write(src_agy.join("antigravity-oauth-token"), "SOURCE_SECRET").unwrap();
 
-    let mut opts_src = AgyLaunchOptions::default();
-    opts_src.conversation_id = Some(src_cid.into());
-    opts_src.source_account_id = Some(source_id.clone());
+    let opts_src = AgyLaunchOptions {
+        conversation_id: Some(src_cid.into()),
+        source_account_id: Some(source_id.clone()),
+        ..Default::default()
+    };
     let mut ctx_src = SessionContext::new(Id::new(), "resume src".into(), "agy".into())
         .with_account(target_id.clone(), target_cref.clone());
     ctx_src.agent_config = Some(serde_json::to_value(&opts_src).unwrap());
     factory.preflight(&ctx_src).unwrap();
 
-    let target_src_db = target_agy.join("conversations").join(format!("{src_cid}.db"));
+    let target_src_db = target_agy
+        .join("conversations")
+        .join(format!("{src_cid}.db"));
     assert!(target_src_db.is_file());
     assert!(!target_src_db
         .symlink_metadata()
@@ -2472,12 +2553,22 @@ fn preflight_agy_imports_from_host_and_explicit_source_without_symlinks_or_creds
     let other_agy = ac_core::agy_auth::profile_dir(&other_id)
         .unwrap()
         .join(".gemini/antigravity-cli");
-    create_valid_conv_db(&other_agy.join("conversations").join(format!("{other_cid}.db")));
-    create_valid_conv_db(&host_agy.join("conversations").join(format!("{other_cid}.db")));
+    create_valid_conv_db(
+        &other_agy
+            .join("conversations")
+            .join(format!("{other_cid}.db")),
+    );
+    create_valid_conv_db(
+        &host_agy
+            .join("conversations")
+            .join(format!("{other_cid}.db")),
+    );
 
-    let mut opts_bad = AgyLaunchOptions::default();
-    opts_bad.conversation_id = Some(other_cid.into());
-    opts_bad.source_account_id = Some(source_id);
+    let opts_bad = AgyLaunchOptions {
+        conversation_id: Some(other_cid.into()),
+        source_account_id: Some(source_id),
+        ..Default::default()
+    };
     let mut ctx_bad = SessionContext::new(Id::new(), "missing in src".into(), "agy".into())
         .with_account(target_id, target_cref);
     ctx_bad.agent_config = Some(serde_json::to_value(&opts_bad).unwrap());
@@ -2601,22 +2692,34 @@ fn test_25_concurrent_fresh_target_imports_succeed_without_race() {
         .join(".gemini/antigravity-cli");
     let dst_conn = Connection::open(dst_distinct_agy.join("conversation_summaries.db")).unwrap();
     let count_sum: i64 = dst_conn
-        .query_row("SELECT COUNT(*) FROM conversation_summaries", [], |r| r.get(0))
+        .query_row("SELECT COUNT(*) FROM conversation_summaries", [], |r| {
+            r.get(0)
+        })
         .unwrap();
     let count_fts: i64 = dst_conn
         .query_row("SELECT COUNT(*) FROM conversations_fts", [], |r| r.get(0))
         .unwrap();
     let count_par: i64 = dst_conn
-        .query_row("SELECT COUNT(*) FROM conversation_parents", [], |r| r.get(0))
+        .query_row("SELECT COUNT(*) FROM conversation_parents", [], |r| {
+            r.get(0)
+        })
         .unwrap();
     assert_eq!(count_sum, 8);
     assert_eq!(count_fts, 8);
     assert_eq!(count_par, 8);
     for i in 0..8 {
         let cid = format!("conv-conc-{i}");
-        validate_conversation_db(&dst_distinct_agy.join("conversations").join(format!("{cid}.db")))
-            .unwrap();
-        assert!(dst_distinct_agy.join("brain").join(&cid).join("notes.md").is_file());
+        validate_conversation_db(
+            &dst_distinct_agy
+                .join("conversations")
+                .join(format!("{cid}.db")),
+        )
+        .unwrap();
+        assert!(dst_distinct_agy
+            .join("brain")
+            .join(&cid)
+            .join("notes.md")
+            .is_file());
         assert!(dst_distinct_agy
             .join("annotations")
             .join(format!("{cid}.pbtxt"))
@@ -2658,16 +2761,23 @@ fn test_25_concurrent_fresh_target_imports_succeed_without_race() {
         .join(".gemini/antigravity-cli");
     let same_conn = Connection::open(dst_same_agy.join("conversation_summaries.db")).unwrap();
     let same_sum: i64 = same_conn
-        .query_row("SELECT COUNT(*) FROM conversation_summaries", [], |r| r.get(0))
+        .query_row("SELECT COUNT(*) FROM conversation_summaries", [], |r| {
+            r.get(0)
+        })
         .unwrap();
     let same_fts: i64 = same_conn
         .query_row("SELECT COUNT(*) FROM conversations_fts", [], |r| r.get(0))
         .unwrap();
     let same_par: i64 = same_conn
-        .query_row("SELECT COUNT(*) FROM conversation_parents", [], |r| r.get(0))
+        .query_row("SELECT COUNT(*) FROM conversation_parents", [], |r| {
+            r.get(0)
+        })
         .unwrap();
     assert_eq!(same_sum, 1);
-    assert_eq!(same_fts, 1, "FTS table must not contain duplicate rows after concurrent overwrite=true");
+    assert_eq!(
+        same_fts, 1,
+        "FTS table must not contain duplicate rows after concurrent overwrite=true"
+    );
     assert_eq!(same_par, 1);
     validate_conversation_db(&dst_same_agy.join("conversations/conv-conc-0.db")).unwrap();
 }

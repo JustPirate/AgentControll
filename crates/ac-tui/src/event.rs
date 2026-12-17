@@ -289,8 +289,30 @@ pub async fn launch_session_and_open(
     account: Option<&Id>,
     launch: Option<&ac_core::agy_launch::AgyLaunchOptions>,
 ) {
+    launch_session_with_preset_and_open(
+        app,
+        client,
+        task_desc,
+        Some(agent_type),
+        account,
+        launch,
+        None,
+    )
+    .await;
+}
+
+/// Create and start a session (optionally from a preset), then open its terminal.
+pub async fn launch_session_with_preset_and_open(
+    app: &mut App,
+    client: &ApiClient,
+    task_desc: &str,
+    agent_type: Option<&str>,
+    account: Option<&Id>,
+    launch: Option<&ac_core::agy_launch::AgyLaunchOptions>,
+    preset: Option<&str>,
+) {
     match client
-        .create_session_with_launch(task_desc, agent_type, None, account, launch)
+        .create_session_with_preset(task_desc, agent_type, None, account, launch, preset)
         .await
     {
         Ok(new_id) => match client.start_session(&new_id).await {
@@ -327,6 +349,47 @@ pub fn active_sessions_for_account(app: &App, account_id: &Id) -> usize {
         .count()
 }
 
+/// Resolve which detail terminal pane contains `column`, falling back to the primary pane
+/// (or right pane if `column` is at or past the divider).
+fn pane_at_column(
+    app: &App,
+    cols: u16,
+    rows: u16,
+    column: u16,
+) -> Option<crate::views::session_detail::PaneGeometry> {
+    let panes = crate::views::session_detail::pane_geometries(app, cols, rows);
+    if panes.is_empty() {
+        return None;
+    }
+    panes
+        .iter()
+        .find(|p| column >= p.rect.x && column < p.rect.right())
+        .cloned()
+        .or_else(|| {
+            if panes.len() > 1 && column >= panes[1].rect.x.saturating_sub(1) {
+                panes.get(1).cloned()
+            } else {
+                panes.into_iter().next()
+            }
+        })
+}
+
+/// Look up a pane by `session_id`, falling back to the primary pane.
+fn pane_for_session(
+    app: &App,
+    cols: u16,
+    rows: u16,
+    target_id: Option<&str>,
+) -> Option<crate::views::session_detail::PaneGeometry> {
+    let panes = crate::views::session_detail::pane_geometries(app, cols, rows);
+    if let Some(id) = target_id {
+        if let Some(found) = panes.iter().find(|p| p.session_id.0 == id) {
+            return Some(found.clone());
+        }
+    }
+    panes.into_iter().next()
+}
+
 /// Handle mouse scroll wheel and click events.
 pub async fn handle_mouse(
     app: &mut App,
@@ -345,8 +408,11 @@ pub async fn handle_mouse(
                     }
                     _ => {}
                 }
-            } else if let Some(ref detail_id) = app.session_detail_id.clone() {
-                app.scroll_session_terminal_up(&detail_id.0, 3);
+            } else if app.session_detail_id.is_some() {
+                let (cols, rows) = crossterm::terminal::size().unwrap_or((80, 24));
+                if let Some(pane) = pane_at_column(app, cols, rows, mouse.column) {
+                    app.scroll_session_terminal_up(&pane.session_id.0, 3);
+                }
             } else {
                 app.prev_row();
             }
@@ -364,33 +430,35 @@ pub async fn handle_mouse(
                         }
                     }
                     Modal::CommandPalette { selected_index, .. } => {
-                        *selected_index += 1;
+                        const COMMAND_PALETTE_ITEM_COUNT: usize = 10;
+                        *selected_index = (*selected_index + 1).min(COMMAND_PALETTE_ITEM_COUNT - 1);
                     }
                     _ => {}
                 }
-            } else if let Some(ref detail_id) = app.session_detail_id.clone() {
-                app.scroll_session_terminal_down(&detail_id.0, 3);
+            } else if app.session_detail_id.is_some() {
+                let (cols, rows) = crossterm::terminal::size().unwrap_or((80, 24));
+                if let Some(pane) = pane_at_column(app, cols, rows, mouse.column) {
+                    app.scroll_session_terminal_down(&pane.session_id.0, 3);
+                }
             } else {
                 app.next_row();
             }
         }
         crossterm::event::MouseEventKind::Down(crossterm::event::MouseButton::Left) => {
-            if app.active_modal.is_none() {
-                if let Some(ref detail_id) = app.session_detail_id.clone() {
-                    let (cols, rows) = crossterm::terminal::size().unwrap_or((80, 24));
-                    let (header_h, footer_h) = if rows < 3 {
-                        (0, 0)
-                    } else if rows < 5 {
-                        (1, 0)
-                    } else {
-                        (1, 1)
-                    };
-                    let term_inner_h = rows.saturating_sub(header_h + footer_h) as usize;
-                    let term_inner_w = cols as usize;
+            if app.active_modal.is_none() && app.session_detail_id.is_some() {
+                let (cols, rows) = crossterm::terminal::size().unwrap_or((80, 24));
+                if let Some(pane) = pane_at_column(app, cols, rows, mouse.column) {
+                    let term_inner_h = pane.rect.height as usize;
+                    let term_inner_w = pane.rect.width as usize;
 
-                    if mouse.row >= header_h && mouse.row < header_h + term_inner_h as u16 {
-                        let rel_row = (mouse.row - header_h) as usize;
-                        let rel_col = (mouse.column as usize).min(term_inner_w.saturating_sub(1));
+                    if mouse.row >= pane.rect.y && mouse.row < pane.rect.bottom() {
+                        let rel_row = (mouse.row - pane.rect.y) as usize;
+                        let rel_col = (mouse.column.saturating_sub(pane.rect.x) as usize)
+                            .min(term_inner_w.saturating_sub(1));
+
+                        if let Some(ref split_id) = app.split_session_id {
+                            app.split_focus_right = &pane.session_id == split_id;
+                        }
 
                         let now = std::time::Instant::now();
                         let is_multiclick = app
@@ -409,9 +477,11 @@ pub async fn handle_mouse(
                         app.mouse_selection.last_click_time = Some(now);
                         app.mouse_selection.last_click_pos = (mouse.column, mouse.row);
                         app.mouse_selection.drag_pos = Some((mouse.column, mouse.row));
+                        app.mouse_selection.target_session_id = Some(pane.session_id.0.clone());
                         app.mouse_selection.is_dragging = true;
 
-                        if let Some(buf) = app.session_terminal_buffers.get_mut(&detail_id.0) {
+                        if let Some(buf) = app.session_terminal_buffers.get_mut(&pane.session_id.0)
+                        {
                             let buf_pos = buf.screen_to_buffer_pos(
                                 rel_col,
                                 rel_row,
@@ -432,36 +502,31 @@ pub async fn handle_mouse(
         crossterm::event::MouseEventKind::Drag(crossterm::event::MouseButton::Left) => {
             if app.active_modal.is_none() && app.mouse_selection.is_dragging {
                 app.mouse_selection.drag_pos = Some((mouse.column, mouse.row));
-                if let Some(ref detail_id) = app.session_detail_id.clone() {
-                    let (cols, rows) = crossterm::terminal::size().unwrap_or((80, 24));
-                    let (header_h, footer_h) = if rows < 3 {
-                        (0, 0)
-                    } else if rows < 5 {
-                        (1, 0)
-                    } else {
-                        (1, 1)
-                    };
-                    let term_inner_h = rows.saturating_sub(header_h + footer_h) as usize;
-                    let term_inner_w = cols as usize;
+                let (cols, rows) = crossterm::terminal::size().unwrap_or((80, 24));
+                let target_sid = app.mouse_selection.target_session_id.clone();
+                if let Some(pane) = pane_for_session(app, cols, rows, target_sid.as_deref()) {
+                    let term_inner_h = pane.rect.height as usize;
+                    let term_inner_w = pane.rect.width as usize;
 
                     // Auto-scroll when dragging to or past viewport boundaries
-                    if mouse.row <= header_h {
-                        let delta = if mouse.row < header_h { 2 } else { 1 };
-                        app.scroll_session_terminal_up(&detail_id.0, delta);
-                    } else if mouse.row + 1 >= header_h + term_inner_h as u16 {
-                        let delta = if mouse.row >= header_h + term_inner_h as u16 {
+                    if mouse.row <= pane.rect.y {
+                        let delta = if mouse.row < pane.rect.y { 2 } else { 1 };
+                        app.scroll_session_terminal_up(&pane.session_id.0, delta);
+                    } else if mouse.row + 1 >= pane.rect.bottom() {
+                        let delta = if mouse.row >= pane.rect.bottom() {
                             2
                         } else {
                             1
                         };
-                        app.scroll_session_terminal_down(&detail_id.0, delta);
+                        app.scroll_session_terminal_down(&pane.session_id.0, delta);
                     }
 
-                    let rel_row = (mouse.row.saturating_sub(header_h) as usize)
+                    let rel_row = (mouse.row.saturating_sub(pane.rect.y) as usize)
                         .min(term_inner_h.saturating_sub(1));
-                    let rel_col = (mouse.column as usize).min(term_inner_w.saturating_sub(1));
+                    let rel_col = (mouse.column.saturating_sub(pane.rect.x) as usize)
+                        .min(term_inner_w.saturating_sub(1));
 
-                    if let Some(buf) = app.session_terminal_buffers.get_mut(&detail_id.0) {
+                    if let Some(buf) = app.session_terminal_buffers.get_mut(&pane.session_id.0) {
                         let buf_pos =
                             buf.screen_to_buffer_pos(rel_col, rel_row, term_inner_h, term_inner_w);
                         buf.update_selection_cursor(buf_pos);
@@ -473,21 +538,25 @@ pub async fn handle_mouse(
             if app.mouse_selection.is_dragging {
                 app.mouse_selection.is_dragging = false;
                 app.mouse_selection.drag_pos = None;
-                if let Some(ref detail_id) = app.session_detail_id.clone() {
-                    let copied_text =
-                        if let Some(buf) = app.session_terminal_buffers.get_mut(&detail_id.0) {
-                            let should_extract = buf.selection.as_ref().map_or(false, |sel| {
-                                !sel.is_empty() || app.mouse_selection.click_count > 1
-                            });
-                            if should_extract {
-                                buf.extract_selected_text()
-                            } else {
-                                buf.clear_selection();
-                                None
-                            }
+                let target_sid = app
+                    .mouse_selection
+                    .target_session_id
+                    .take()
+                    .or_else(|| app.session_detail_id.as_ref().map(|id| id.0.clone()));
+                if let Some(ref sid) = target_sid {
+                    let copied_text = if let Some(buf) = app.session_terminal_buffers.get_mut(sid) {
+                        let should_extract = buf.selection.as_ref().is_some_and(|sel| {
+                            !sel.is_empty() || app.mouse_selection.click_count > 1
+                        });
+                        if should_extract {
+                            buf.extract_selected_text()
                         } else {
+                            buf.clear_selection();
                             None
-                        };
+                        }
+                    } else {
+                        None
+                    };
 
                     if let Some(text) = copied_text {
                         if !text.is_empty() {
@@ -505,41 +574,46 @@ pub async fn handle_mouse(
                 }
             }
         }
-        crossterm::event::MouseEventKind::Up(crossterm::event::MouseButton::Right) => {
-            if app.active_modal.is_none() {
-                if let Some(ref detail_id) = app.session_detail_id.clone() {
-                    let has_selection = app
-                        .session_terminal_buffers
-                        .get(&detail_id.0)
-                        .map(|b| b.is_selecting())
-                        .unwrap_or(false);
+        crossterm::event::MouseEventKind::Up(crossterm::event::MouseButton::Right)
+            if app.active_modal.is_none() && app.session_detail_id.is_some() =>
+        {
+            let (cols, rows) = crossterm::terminal::size().unwrap_or((80, 24));
+            if let Some(pane) = pane_at_column(app, cols, rows, mouse.column) {
+                let has_selection = app
+                    .session_terminal_buffers
+                    .get(&pane.session_id.0)
+                    .map(|b| b.is_selecting())
+                    .unwrap_or(false);
 
-                    if has_selection {
-                        let copied_text =
-                            if let Some(buf) = app.session_terminal_buffers.get_mut(&detail_id.0) {
-                                let text = buf.extract_selected_text();
-                                buf.clear_selection();
-                                text
-                            } else {
-                                None
-                            };
+                if has_selection {
+                    let copied_text = if let Some(buf) =
+                        app.session_terminal_buffers.get_mut(&pane.session_id.0)
+                    {
+                        let text = buf.extract_selected_text();
+                        buf.clear_selection();
+                        text
+                    } else {
+                        None
+                    };
 
-                        if let Some(text) = copied_text {
-                            if !text.is_empty() {
-                                crate::clipboard::copy(&text);
-                                let line_count = text.lines().count();
-                                let char_count = text.len();
-                                app.set_status(
+                    if let Some(text) = copied_text {
+                        if !text.is_empty() {
+                            crate::clipboard::copy(&text);
+                            let line_count = text.lines().count();
+                            let char_count = text.len();
+                            app.set_status(
                                     format!(
                                         "Copied {line_count} line(s), {char_count} char(s) to clipboard"
                                     ),
                                     StatusType::Success,
                                 );
-                            }
                         }
-                    } else if let Some(pasted) = crate::clipboard::paste() {
-                        handle_paste(app, client, &pasted).await?;
                     }
+                } else if let Some(pasted) = crate::clipboard::paste() {
+                    if let Some(ref split_id) = app.split_session_id {
+                        app.split_focus_right = &pane.session_id == split_id;
+                    }
+                    handle_paste(app, client, &pasted).await?;
                 }
             }
         }
@@ -556,23 +630,17 @@ pub fn handle_mouse_autoscroll(app: &mut App) {
     let Some((col, row)) = app.mouse_selection.drag_pos else {
         return;
     };
-    let Some(ref detail_id) = app.session_detail_id.clone() else {
-        return;
-    };
 
     let (cols, rows) = crossterm::terminal::size().unwrap_or((80, 24));
-    let (header_h, footer_h) = if rows < 3 {
-        (0, 0)
-    } else if rows < 5 {
-        (1, 0)
-    } else {
-        (1, 1)
+    let target_sid = app.mouse_selection.target_session_id.clone();
+    let Some(pane) = pane_for_session(app, cols, rows, target_sid.as_deref()) else {
+        return;
     };
-    let term_inner_h = rows.saturating_sub(header_h + footer_h) as usize;
-    let term_inner_w = cols as usize;
+    let term_inner_h = pane.rect.height as usize;
+    let term_inner_w = pane.rect.width as usize;
 
-    let is_top = row <= header_h;
-    let is_bottom = row + 1 >= header_h + term_inner_h as u16;
+    let is_top = row <= pane.rect.y;
+    let is_bottom = row + 1 >= pane.rect.bottom();
 
     if !is_top && !is_bottom {
         return;
@@ -586,28 +654,21 @@ pub fn handle_mouse_autoscroll(app: &mut App) {
     }
     app.mouse_selection.last_autoscroll_time = Some(now);
 
+    let rel_col = (col.saturating_sub(pane.rect.x) as usize).min(term_inner_w.saturating_sub(1));
+
     if is_top {
-        let delta = if row < header_h { 2 } else { 1 };
-        app.scroll_session_terminal_up(&detail_id.0, delta);
-        if let Some(buf) = app.session_terminal_buffers.get_mut(&detail_id.0) {
-            let buf_pos = buf.screen_to_buffer_pos(
-                (col as usize).min(term_inner_w.saturating_sub(1)),
-                0,
-                term_inner_h,
-                term_inner_w,
-            );
+        let delta = if row < pane.rect.y { 2 } else { 1 };
+        app.scroll_session_terminal_up(&pane.session_id.0, delta);
+        if let Some(buf) = app.session_terminal_buffers.get_mut(&pane.session_id.0) {
+            let buf_pos = buf.screen_to_buffer_pos(rel_col, 0, term_inner_h, term_inner_w);
             buf.update_selection_cursor(buf_pos);
         }
     } else if is_bottom {
-        let delta = if row >= header_h + term_inner_h as u16 {
-            2
-        } else {
-            1
-        };
-        app.scroll_session_terminal_down(&detail_id.0, delta);
-        if let Some(buf) = app.session_terminal_buffers.get_mut(&detail_id.0) {
+        let delta = if row >= pane.rect.bottom() { 2 } else { 1 };
+        app.scroll_session_terminal_down(&pane.session_id.0, delta);
+        if let Some(buf) = app.session_terminal_buffers.get_mut(&pane.session_id.0) {
             let buf_pos = buf.screen_to_buffer_pos(
-                (col as usize).min(term_inner_w.saturating_sub(1)),
+                rel_col,
                 term_inner_h.saturating_sub(1),
                 term_inner_h,
                 term_inner_w,
@@ -1323,9 +1384,7 @@ pub async fn handle_key(app: &mut App, client: &ApiClient, key: KeyEvent) -> Res
                         app.active_modal = None;
                     }
                     KeyCode::Up | KeyCode::Char('k') => {
-                        if selected_index > 0 {
-                            selected_index -= 1;
-                        }
+                        selected_index = selected_index.saturating_sub(1);
                         app.active_modal = Some(Modal::SwitchAccount {
                             session_id,
                             agent_type,
@@ -1500,7 +1559,7 @@ pub async fn handle_key(app: &mut App, client: &ApiClient, key: KeyEvent) -> Res
                         app.active_modal = None;
                     }
                     KeyCode::Tab | KeyCode::Down => {
-                        let max_fields = if auth_method == 2 { 3 } else { 4 };
+                        let max_fields = if auth_method == 1 { 4 } else { 3 };
                         active_field = (active_field + 1) % max_fields;
                         app.active_modal = Some(Modal::AddAccount {
                             label,
@@ -1511,7 +1570,7 @@ pub async fn handle_key(app: &mut App, client: &ApiClient, key: KeyEvent) -> Res
                         });
                     }
                     KeyCode::BackTab | KeyCode::Up => {
-                        let max_fields = if auth_method == 2 { 3 } else { 4 };
+                        let max_fields = if auth_method == 1 { 4 } else { 3 };
                         active_field = if active_field == 0 {
                             max_fields - 1
                         } else {
@@ -1527,6 +1586,9 @@ pub async fn handle_key(app: &mut App, client: &ApiClient, key: KeyEvent) -> Res
                     }
                     KeyCode::Left if active_field == 2 => {
                         auth_method = if auth_method == 0 { 2 } else { auth_method - 1 };
+                        if auth_method != 1 && active_field >= 3 {
+                            active_field = 2;
+                        }
                         app.active_modal = Some(Modal::AddAccount {
                             label,
                             provider,
@@ -1537,6 +1599,9 @@ pub async fn handle_key(app: &mut App, client: &ApiClient, key: KeyEvent) -> Res
                     }
                     KeyCode::Right if active_field == 2 => {
                         auth_method = (auth_method + 1) % 3;
+                        if auth_method != 1 && active_field >= 3 {
+                            active_field = 2;
+                        }
                         app.active_modal = Some(Modal::AddAccount {
                             label,
                             provider,
@@ -1561,6 +1626,9 @@ pub async fn handle_key(app: &mut App, client: &ApiClient, key: KeyEvent) -> Res
                     }
                     KeyCode::Char(' ') if active_field == 2 => {
                         auth_method = (auth_method + 1) % 3;
+                        if auth_method != 1 && active_field >= 3 {
+                            active_field = 2;
+                        }
                         app.active_modal = Some(Modal::AddAccount {
                             label,
                             provider,
@@ -1636,89 +1704,279 @@ pub async fn handle_key(app: &mut App, client: &ApiClient, key: KeyEvent) -> Res
                         });
                     }
                     KeyCode::Enter => {
-                        if auth_method != 1 {
-                            app.set_status(
-                                "Only Token / Key is supported for this provider.",
-                                StatusType::Error,
-                            );
-                            app.active_modal = Some(Modal::AddAccount {
-                                label,
-                                provider,
-                                auth_method,
-                                token,
-                                active_field,
-                            });
-                            return Ok(());
-                        }
-                        let cred_id = ulid::Ulid::new().to_string();
-                        let token_data = if token.trim().is_empty() {
-                            None
-                        } else {
-                            Some(token.trim().to_string())
-                        };
-                        let default_label = if provider == "claude" {
-                            "Claude Account".to_string()
-                        } else {
-                            "Personal Google".to_string()
-                        };
-                        let final_label = if label.trim().is_empty() {
-                            default_label
-                        } else {
-                            label.trim().to_string()
-                        };
-
-                        match ac_core::credentials::save_credential(
-                            &provider,
-                            &cred_id,
-                            &final_label,
-                            "api_token",
-                            token_data,
-                        ) {
-                            Ok(cred_ref) => {
-                                let agent_types: Vec<&str> = match provider.as_str() {
-                                    "claude" => vec!["claude", "claude-code"],
-                                    _ => vec!["pty", "generic-pty"],
-                                };
-
-                                match client
-                                    .register_account(
-                                        &final_label,
-                                        &provider,
-                                        &agent_types,
-                                        &cred_ref,
-                                        2,
-                                        &[],
-                                    )
-                                    .await
-                                {
-                                    Ok(_) => {
-                                        app.active_modal = None;
+                        if ac_core::claude_auth::is_claude_provider(&provider) {
+                            let final_label = if label.trim().is_empty() {
+                                "Claude Account".to_string()
+                            } else {
+                                label.trim().to_string()
+                            };
+                            let cred_res = match auth_method {
+                                0 => ac_core::claude_auth::save_claude_oauth_profile(&final_label),
+                                1 => {
+                                    if token.trim().is_empty() {
                                         app.set_status(
-                                            format!(
-                                                "✓ Account \"{}\" added successfully!",
-                                                final_label
-                                            ),
-                                            StatusType::Success,
-                                        );
-                                        refresh_data(app, client).await;
-                                    }
-                                    Err(e) => {
-                                        app.set_status(
-                                            format!("Failed to register account: {}", e),
+                                            "API key cannot be empty.",
                                             StatusType::Error,
                                         );
+                                        app.active_modal = Some(Modal::AddAccount {
+                                            label,
+                                            provider,
+                                            auth_method,
+                                            token,
+                                            active_field,
+                                        });
+                                        return Ok(());
+                                    }
+                                    ac_core::claude_auth::save_claude_api_key(
+                                        &final_label,
+                                        token.trim(),
+                                    )
+                                }
+                                _ => {
+                                    app.set_status(
+                                        "Claude Code supports OAuth Profile (1) or API Key (2).",
+                                        StatusType::Error,
+                                    );
+                                    app.active_modal = Some(Modal::AddAccount {
+                                        label,
+                                        provider,
+                                        auth_method,
+                                        token,
+                                        active_field,
+                                    });
+                                    return Ok(());
+                                }
+                            };
+
+                            match cred_res {
+                                Ok(cred_ref) => {
+                                    match client
+                                        .register_account(
+                                            &final_label,
+                                            ac_core::claude_auth::PROVIDER,
+                                            &ac_core::claude_auth::AGENT_TYPES,
+                                            &cred_ref,
+                                            2,
+                                            &["anthropic"],
+                                        )
+                                        .await
+                                    {
+                                        Ok(account_id) => {
+                                            let profile_warn =
+                                                ac_core::claude_auth::prepare_claude_profile(
+                                                    &account_id,
+                                                    Some(&cred_ref),
+                                                )
+                                                .err();
+                                            app.active_modal = None;
+                                            if let Some(err) = profile_warn {
+                                                app.set_status(
+                                                    format!(
+                                                        "Account \"{}\" added (profile warning: {})",
+                                                        final_label, err
+                                                    ),
+                                                    StatusType::Warning,
+                                                );
+                                            } else {
+                                                app.set_status(
+                                                    format!(
+                                                        "✓ Account \"{}\" added successfully!",
+                                                        final_label
+                                                    ),
+                                                    StatusType::Success,
+                                                );
+                                            }
+                                            refresh_data(app, client).await;
+                                        }
+                                        Err(e) => {
+                                            ac_core::claude_auth::discard_credential(&cred_ref);
+                                            app.set_status(
+                                                format!("Failed to register account: {}", e),
+                                                StatusType::Error,
+                                            );
+                                            app.active_modal = Some(Modal::AddAccount {
+                                                label,
+                                                provider,
+                                                auth_method,
+                                                token,
+                                                active_field,
+                                            });
+                                        }
+                                    }
+                                }
+                                Err(e) => {
+                                    app.set_status(
+                                        format!("Failed to save credential: {}", e),
+                                        StatusType::Error,
+                                    );
+                                    app.active_modal = Some(Modal::AddAccount {
+                                        label,
+                                        provider,
+                                        auth_method,
+                                        token,
+                                        active_field,
+                                    });
+                                }
+                            }
+                        } else {
+                            // Generic PTY provider
+                            let final_label = if label.trim().is_empty() {
+                                "Generic PTY".to_string()
+                            } else {
+                                label.trim().to_string()
+                            };
+                            match auth_method {
+                                0 => {
+                                    app.set_status(
+                                        "Browser sign-in is not supported for Generic PTY. Choose Token / Key (2) or Host-managed (3).",
+                                        StatusType::Error,
+                                    );
+                                    app.active_modal = Some(Modal::AddAccount {
+                                        label,
+                                        provider,
+                                        auth_method,
+                                        token,
+                                        active_field,
+                                    });
+                                }
+                                1 => {
+                                    if token.trim().is_empty() {
+                                        app.set_status(
+                                            "Token / Key cannot be empty (choose Host-managed [3] for no token).",
+                                            StatusType::Error,
+                                        );
+                                        app.active_modal = Some(Modal::AddAccount {
+                                            label,
+                                            provider,
+                                            auth_method,
+                                            token,
+                                            active_field,
+                                        });
+                                        return Ok(());
+                                    }
+                                    let cred_id = ulid::Ulid::new().to_string();
+                                    let token_data = Some(token.trim().to_string());
+                                    match ac_core::credentials::save_credential(
+                                        &provider,
+                                        &cred_id,
+                                        &final_label,
+                                        "api_token",
+                                        token_data,
+                                    ) {
+                                        Ok(cred_ref) => {
+                                            match client
+                                                .register_account(
+                                                    &final_label,
+                                                    &provider,
+                                                    &["pty", "generic-pty"],
+                                                    &cred_ref,
+                                                    2,
+                                                    &[],
+                                                )
+                                                .await
+                                            {
+                                                Ok(_) => {
+                                                    app.active_modal = None;
+                                                    app.set_status(
+                                                        format!(
+                                                            "✓ Account \"{}\" added successfully!",
+                                                            final_label
+                                                        ),
+                                                        StatusType::Success,
+                                                    );
+                                                    refresh_data(app, client).await;
+                                                }
+                                                Err(e) => {
+                                                    let cred_path =
+                                                        ac_core::credentials::credentials_dir()
+                                                            .join(format!(
+                                                                "{}_{}.json",
+                                                                provider, cred_id
+                                                            ));
+                                                    let _ = std::fs::remove_file(cred_path);
+                                                    app.set_status(
+                                                        format!(
+                                                            "Failed to register account: {}",
+                                                            e
+                                                        ),
+                                                        StatusType::Error,
+                                                    );
+                                                    app.active_modal = Some(Modal::AddAccount {
+                                                        label,
+                                                        provider,
+                                                        auth_method,
+                                                        token,
+                                                        active_field,
+                                                    });
+                                                }
+                                            }
+                                        }
+                                        Err(e) => {
+                                            app.set_status(
+                                                format!("Failed to save credential: {}", e),
+                                                StatusType::Error,
+                                            );
+                                            app.active_modal = Some(Modal::AddAccount {
+                                                label,
+                                                provider,
+                                                auth_method,
+                                                token,
+                                                active_field,
+                                            });
+                                        }
+                                    }
+                                }
+                                _ => {
+                                    // Host-managed PTY (no stored credential file)
+                                    match client
+                                        .register_account(
+                                            &final_label,
+                                            &provider,
+                                            &["pty", "generic-pty"],
+                                            "ref:none",
+                                            2,
+                                            &[],
+                                        )
+                                        .await
+                                    {
+                                        Ok(_) => {
+                                            app.active_modal = None;
+                                            app.set_status(
+                                                format!(
+                                                    "✓ Host-managed PTY account \"{}\" added successfully!",
+                                                    final_label
+                                                ),
+                                                StatusType::Success,
+                                            );
+                                            refresh_data(app, client).await;
+                                        }
+                                        Err(e) => {
+                                            app.set_status(
+                                                format!("Failed to register account: {}", e),
+                                                StatusType::Error,
+                                            );
+                                            app.active_modal = Some(Modal::AddAccount {
+                                                label,
+                                                provider,
+                                                auth_method,
+                                                token,
+                                                active_field,
+                                            });
+                                        }
                                     }
                                 }
                             }
-                            Err(e) => {
-                                app.set_status(
-                                    format!("Failed to save credential: {}", e),
-                                    StatusType::Error,
-                                );
-                            }
                         }
                     }
-                    _ => {}
+                    _ => {
+                        app.active_modal = Some(Modal::AddAccount {
+                            label,
+                            provider,
+                            auth_method,
+                            token,
+                            active_field,
+                        });
+                    }
                 }
             }
 
@@ -1819,6 +2077,14 @@ pub async fn handle_key(app: &mut App, client: &ApiClient, key: KeyEvent) -> Res
                         let agent = match a.provider.to_lowercase().as_str() {
                             p if p.contains("claude") => "claude",
                             p if p.contains("codex") => "codex",
+                            p if p.contains("pty")
+                                || p.contains("shell")
+                                || a.agent_types.iter().any(|t| {
+                                    matches!(t.to_ascii_lowercase().as_str(), "pty" | "generic-pty")
+                                }) =>
+                            {
+                                "pty"
+                            }
                             _ => "agy",
                         };
                         (agent, Some(a.id.clone()))
@@ -1855,7 +2121,7 @@ pub async fn handle_key(app: &mut App, client: &ApiClient, key: KeyEvent) -> Res
                 }
                 KeyCode::Up | KeyCode::Char('k') => {
                     selected_index = if selected_index == 0 {
-                        8
+                        9
                     } else {
                         selected_index - 1
                     };
@@ -1865,7 +2131,7 @@ pub async fn handle_key(app: &mut App, client: &ApiClient, key: KeyEvent) -> Res
                     });
                 }
                 KeyCode::Down | KeyCode::Char('j') => {
-                    selected_index = (selected_index + 1) % 9;
+                    selected_index = (selected_index + 1) % 10;
                     app.active_modal = Some(Modal::CommandPalette {
                         session_id,
                         selected_index,
@@ -1917,15 +2183,27 @@ pub async fn handle_key(app: &mut App, client: &ApiClient, key: KeyEvent) -> Res
                         }
                         7 => {
                             // Copy Session ID
-                            app.set_status(
-                                format!("Session ID: {}", session_id.0),
-                                StatusType::Info,
-                            );
+                            let copied = crate::clipboard::copy(&session_id.0);
+                            if copied {
+                                app.set_status(
+                                    format!("Copied session ID: {}", session_id.0),
+                                    StatusType::Success,
+                                );
+                            } else {
+                                app.set_status(
+                                    format!("Session ID (OSC 52 copied): {}", session_id.0),
+                                    StatusType::Info,
+                                );
+                            }
                         }
                         8 => {
                             // Return to Sessions
                             app.close_session_detail();
                             app.set_tab(Tab::Sessions);
+                        }
+                        9 => {
+                            // Apply / Launch Preset
+                            app.active_modal = Some(Modal::PresetPicker { selected_index: 0 });
                         }
                         _ => {}
                     }
@@ -1940,8 +2218,8 @@ pub async fn handle_key(app: &mut App, client: &ApiClient, key: KeyEvent) -> Res
 
             Modal::Approval {
                 interaction_id,
-                tool_name: _,
-                prompt: _,
+                tool_name,
+                prompt,
             } => match key.code {
                 KeyCode::Char('a') | KeyCode::Char('A') | KeyCode::Enter => {
                     app.active_modal = None;
@@ -1974,14 +2252,22 @@ pub async fn handle_key(app: &mut App, client: &ApiClient, key: KeyEvent) -> Res
                 KeyCode::Esc => {
                     app.active_modal = None;
                 }
-                _ => {}
+                _ => {
+                    app.active_modal = Some(Modal::Approval {
+                        interaction_id,
+                        tool_name,
+                        prompt,
+                    });
+                }
             },
 
-            Modal::SessionInfo { session_id: _ } => match key.code {
+            Modal::SessionInfo { session_id } => match key.code {
                 KeyCode::Esc | KeyCode::Enter => {
                     app.active_modal = None;
                 }
-                _ => {}
+                _ => {
+                    app.active_modal = Some(Modal::SessionInfo { session_id });
+                }
             },
 
             Modal::RegisterProject {
@@ -1989,7 +2275,7 @@ pub async fn handle_key(app: &mut App, client: &ApiClient, key: KeyEvent) -> Res
                 mut repo_path,
                 mut policy_index,
                 mut active_field,
-                error: _,
+                error,
             } => match key.code {
                 KeyCode::Esc => {
                     app.active_modal = None;
@@ -2018,8 +2304,19 @@ pub async fn handle_key(app: &mut App, client: &ApiClient, key: KeyEvent) -> Res
                         error: None,
                     });
                 }
-                KeyCode::Left | KeyCode::Right if active_field == 2 => {
-                    policy_index = (policy_index + 1) % 3;
+                KeyCode::Left if active_field == 2 => {
+                    let count = crate::app::REGISTER_PROJECT_POLICIES.len();
+                    policy_index = (policy_index + count - 1) % count;
+                    app.active_modal = Some(Modal::RegisterProject {
+                        name,
+                        repo_path,
+                        policy_index,
+                        active_field,
+                        error: None,
+                    });
+                }
+                KeyCode::Right if active_field == 2 => {
+                    policy_index = (policy_index + 1) % crate::app::REGISTER_PROJECT_POLICIES.len();
                     app.active_modal = Some(Modal::RegisterProject {
                         name,
                         repo_path,
@@ -2099,12 +2396,9 @@ pub async fn handle_key(app: &mut App, client: &ApiClient, key: KeyEvent) -> Res
                         });
                         return Ok(());
                     }
-                    let policies = [
-                        "isolated-worktree",
-                        "read-only-workspace",
-                        "current-working-dir",
-                    ];
-                    let pol = policies.get(policy_index).copied();
+                    let pol = crate::app::REGISTER_PROJECT_POLICIES
+                        .get(policy_index)
+                        .map(|(value, _)| *value);
                     match client
                         .register_project(&trimmed_name, &trimmed_repo, Some("agy"), &[], pol)
                         .await
@@ -2128,7 +2422,15 @@ pub async fn handle_key(app: &mut App, client: &ApiClient, key: KeyEvent) -> Res
                         }
                     }
                 }
-                _ => {}
+                _ => {
+                    app.active_modal = Some(Modal::RegisterProject {
+                        name,
+                        repo_path,
+                        policy_index,
+                        active_field,
+                        error,
+                    });
+                }
             },
 
             Modal::ConfirmRemoveProject { project_id, name } => match key.code {
@@ -2153,13 +2455,12 @@ pub async fn handle_key(app: &mut App, client: &ApiClient, key: KeyEvent) -> Res
                 KeyCode::Char('n') | KeyCode::Char('N') | KeyCode::Esc => {
                     app.active_modal = None;
                 }
-                _ => {}
+                _ => {
+                    app.active_modal = Some(Modal::ConfirmRemoveProject { project_id, name });
+                }
             },
 
-            Modal::SetDefaultWorkingDir {
-                mut input,
-                error: _,
-            } => match key.code {
+            Modal::SetDefaultWorkingDir { mut input, error } => match key.code {
                 KeyCode::Esc => {
                     app.active_modal = None;
                 }
@@ -2173,9 +2474,7 @@ pub async fn handle_key(app: &mut App, client: &ApiClient, key: KeyEvent) -> Res
                 }
                 KeyCode::Enter => {
                     let trimmed = input.trim();
-                    let home = std::env::var("HOME")
-                        .map(std::path::PathBuf::from)
-                        .unwrap_or_else(|_| std::path::PathBuf::from("/"));
+                    let home = ac_core::platform::paths::home_dir();
                     let cwd = std::env::current_dir().unwrap_or_else(|_| home.clone());
                     let resolved = ac_core::agy_launch::resolve_dir_input(trimmed, &cwd, &home);
                     if !resolved.is_dir() {
@@ -2196,7 +2495,9 @@ pub async fn handle_key(app: &mut App, client: &ApiClient, key: KeyEvent) -> Res
                         StatusType::Success,
                     );
                 }
-                _ => {}
+                _ => {
+                    app.active_modal = Some(Modal::SetDefaultWorkingDir { input, error });
+                }
             },
 
             Modal::UrlPicker {
@@ -2269,7 +2570,7 @@ pub async fn handle_key(app: &mut App, client: &ApiClient, key: KeyEvent) -> Res
             Modal::ChangeKeybind {
                 action_name,
                 action_label,
-                current_key: _,
+                current_key,
             } => {
                 if key.code == KeyCode::Esc {
                     app.active_modal = None;
@@ -2303,7 +2604,64 @@ pub async fn handle_key(app: &mut App, client: &ApiClient, key: KeyEvent) -> Res
                     app.active_modal = None;
                     return Ok(());
                 }
+                app.active_modal = Some(Modal::ChangeKeybind {
+                    action_name,
+                    action_label,
+                    current_key,
+                });
             }
+            Modal::PresetPicker { mut selected_index } => match key.code {
+                KeyCode::Esc => {
+                    app.active_modal = None;
+                }
+                KeyCode::Up | KeyCode::Char('k') => {
+                    if !app.presets.is_empty() {
+                        selected_index = if selected_index == 0 {
+                            app.presets.len() - 1
+                        } else {
+                            selected_index - 1
+                        };
+                    }
+                    app.active_modal = Some(Modal::PresetPicker { selected_index });
+                }
+                KeyCode::Down | KeyCode::Char('j') => {
+                    if !app.presets.is_empty() {
+                        selected_index = (selected_index + 1) % app.presets.len();
+                    }
+                    app.active_modal = Some(Modal::PresetPicker { selected_index });
+                }
+                KeyCode::Char('a') | KeyCode::Char('A') => {
+                    if let Some(preset) = app.presets.get(selected_index).cloned() {
+                        app.active_modal = None;
+                        crate::launch::open_start_session_with_preset(
+                            app,
+                            Some(&preset),
+                            selected_index + 1,
+                        );
+                    } else {
+                        app.active_modal = None;
+                    }
+                }
+                KeyCode::Enter => {
+                    let picked = app.presets.get(selected_index).cloned();
+                    app.active_modal = None;
+                    if let Some(preset) = picked {
+                        launch_session_with_preset_and_open(
+                            app,
+                            client,
+                            "",
+                            None,
+                            None,
+                            None,
+                            Some(preset.name.as_str()),
+                        )
+                        .await;
+                    }
+                }
+                _ => {
+                    app.active_modal = Some(Modal::PresetPicker { selected_index });
+                }
+            },
         }
         return Ok(());
     }
@@ -2345,17 +2703,17 @@ pub async fn handle_key(app: &mut App, client: &ApiClient, key: KeyEvent) -> Res
         }
 
         // Focus Switch between Split Panes: default Alt+W (or user configured)
-        if crate::keybinding::matches_action(&key, "switch_split_focus", &app.user_settings) {
-            if app.split_session_id.is_some() {
-                app.switch_split_focus();
-                let pane_name = if app.split_focus_right {
-                    "right"
-                } else {
-                    "left"
-                };
-                app.set_status(format!("Focused {pane_name} split pane"), StatusType::Info);
-                return Ok(());
-            }
+        if crate::keybinding::matches_action(&key, "switch_split_focus", &app.user_settings)
+            && app.split_session_id.is_some()
+        {
+            app.switch_split_focus();
+            let pane_name = if app.split_focus_right {
+                "right"
+            } else {
+                "left"
+            };
+            app.set_status(format!("Focused {pane_name} split pane"), StatusType::Info);
+            return Ok(());
         }
 
         let detail_id = app.focused_session_id().unwrap_or(detail_id);
@@ -2949,7 +3307,10 @@ pub async fn handle_key(app: &mut App, client: &ApiClient, key: KeyEvent) -> Res
                     } else {
                         // No local prompt history entry to cycle: forward Up arrow to PTY.
                         let _ = client
-                            .send_input(&detail_id, arrow_escape_seq(app_cursor, key.modifiers, 'A'))
+                            .send_input(
+                                &detail_id,
+                                arrow_escape_seq(app_cursor, key.modifiers, 'A'),
+                            )
                             .await;
                     }
                 }
@@ -3004,7 +3365,10 @@ pub async fn handle_key(app: &mut App, client: &ApiClient, key: KeyEvent) -> Res
                     } else {
                         // Not navigating local prompt history: forward Down arrow to PTY.
                         let _ = client
-                            .send_input(&detail_id, arrow_escape_seq(app_cursor, key.modifiers, 'B'))
+                            .send_input(
+                                &detail_id,
+                                arrow_escape_seq(app_cursor, key.modifiers, 'B'),
+                            )
                             .await;
                     }
                 }
@@ -3132,6 +3496,21 @@ pub async fn handle_key(app: &mut App, client: &ApiClient, key: KeyEvent) -> Res
                 app.set_tab(Tab::Activity);
                 return Ok(());
             }
+        }
+        KeyCode::Char('P')
+            if !key.modifiers.contains(KeyModifiers::CONTROL)
+                && !key.modifiers.contains(KeyModifiers::ALT) =>
+        {
+            app.active_modal = Some(Modal::PresetPicker { selected_index: 0 });
+            return Ok(());
+        }
+        KeyCode::Char('p')
+            if key.modifiers.contains(KeyModifiers::SHIFT)
+                && !key.modifiers.contains(KeyModifiers::CONTROL)
+                && !key.modifiers.contains(KeyModifiers::ALT) =>
+        {
+            app.active_modal = Some(Modal::PresetPicker { selected_index: 0 });
+            return Ok(());
         }
         _ => {}
     }
@@ -3334,7 +3713,12 @@ pub async fn handle_key(app: &mut App, client: &ApiClient, key: KeyEvent) -> Res
             KeyCode::Up | KeyCode::Char('k') => app.prev_row(),
             KeyCode::Down | KeyCode::Char('j') => app.next_row(),
             KeyCode::Enter => {
-                crate::launch::open_new_session(app);
+                let agent_type = match app.selected_agent {
+                    0 => "agy",
+                    1 => "claude",
+                    _ => "pty",
+                };
+                crate::launch::open_start_session_with_agent(app, agent_type);
             }
             _ => {}
         },
@@ -3748,8 +4132,12 @@ pub async fn refresh_data(app: &mut App, client: &ApiClient) {
     if let Ok(projects) = client.list_projects().await {
         app.projects = projects;
     }
-    if let Ok(events) = client.query_events(None, Some(100)).await {
-        app.events = events;
+    if let Ok(mut events) = client.query_latest_events(100).await {
+        events.sort_by_key(|a| std::cmp::Reverse(a.seq));
+        app.events = events.into();
+    }
+    if let Ok(presets) = client.list_presets().await {
+        app.presets = presets;
     }
     app.clamp_selections();
     app.daemon_connected = client.check_daemon().await;
@@ -3765,11 +4153,7 @@ pub async fn refresh_data(app: &mut App, client: &ApiClient) {
 /// Scan raw output chunks for the last alternate-screen mode sequence
 /// (`CSI ? 47/1047/1049 h|l`). `state`/`tail` carry the result and a small
 /// overlap so sequences split across event chunks are still detected.
-fn scan_alt_screen_modes(
-    state: &mut Option<bool>,
-    tail: &mut Vec<u8>,
-    text: &[u8],
-) {
+fn scan_alt_screen_modes(state: &mut Option<bool>, tail: &mut Vec<u8>, text: &[u8]) {
     const OVERLAP: usize = 32;
     let mut combined = std::mem::take(tail);
     combined.extend_from_slice(text);
@@ -3964,5 +4348,197 @@ async fn handle_session_resume_or_run(
                 StatusType::Info,
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ac_core::{
+        adapter::CompositeAdapterFactory,
+        event_store::EventStore,
+        ipc::IpcServer,
+        project_registry::{ProjectRegistry, ProjectRegistryHandle, ProjectStore},
+        session::manager::{SessionManager, SessionManagerHandle},
+        types::WorkspacePolicy,
+    };
+    use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+    use tokio::sync::{broadcast, mpsc};
+
+    #[tokio::test]
+    async fn register_project_modal_submits_policies_accepted_by_daemon() {
+        let dir = tempfile::tempdir().unwrap();
+        let sock_path = dir.path().join("reg_modal.sock");
+        let repo_a = dir.path().join("repo-a");
+        let repo_b = dir.path().join("repo-b");
+        std::fs::create_dir_all(&repo_a).unwrap();
+        std::fs::create_dir_all(&repo_b).unwrap();
+
+        let store = EventStore::open_in_memory().unwrap();
+        let (cmd_tx, cmd_rx) = mpsc::channel(16);
+        let (event_tx, _) = broadcast::channel(16);
+        let mgr = SessionManager::new(
+            store,
+            cmd_rx,
+            event_tx.clone(),
+            1,
+            Box::new(CompositeAdapterFactory::new()),
+        );
+        let mgr_handle = SessionManagerHandle::new(cmd_tx);
+        let proj_store = ProjectStore::open_in_memory().unwrap();
+        let proj_reg = ProjectRegistryHandle::new(ProjectRegistry::new(proj_store).unwrap());
+
+        let server = IpcServer::bind(&sock_path, mgr_handle, event_tx)
+            .unwrap()
+            .with_project_registry(proj_reg.clone());
+        let srv_task = tokio::spawn(async move { server.run().await });
+        let mgr_task = tokio::spawn(async move { mgr.run().await });
+
+        let client = ApiClient::new(sock_path);
+        let mut app = App::new();
+
+        // Index 0 -> worktree_per_session
+        app.active_modal = Some(Modal::RegisterProject {
+            name: "proj-worktree".into(),
+            repo_path: repo_a.to_string_lossy().into_owned(),
+            policy_index: 0,
+            active_field: 2,
+            error: None,
+        });
+        handle_key(
+            &mut app,
+            &client,
+            KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+        )
+        .await
+        .unwrap();
+        assert!(app.active_modal.is_none());
+
+        // Cycle Right on index 0 -> index 1 ("shared"), then cycle Left back and Right again.
+        app.active_modal = Some(Modal::RegisterProject {
+            name: "proj-shared".into(),
+            repo_path: repo_b.to_string_lossy().into_owned(),
+            policy_index: 0,
+            active_field: 2,
+            error: None,
+        });
+        handle_key(
+            &mut app,
+            &client,
+            KeyEvent::new(KeyCode::Right, KeyModifiers::NONE),
+        )
+        .await
+        .unwrap();
+        handle_key(
+            &mut app,
+            &client,
+            KeyEvent::new(KeyCode::Left, KeyModifiers::NONE),
+        )
+        .await
+        .unwrap();
+        handle_key(
+            &mut app,
+            &client,
+            KeyEvent::new(KeyCode::Right, KeyModifiers::NONE),
+        )
+        .await
+        .unwrap();
+        handle_key(
+            &mut app,
+            &client,
+            KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+        )
+        .await
+        .unwrap();
+        assert!(app.active_modal.is_none());
+
+        let projects = client.list_projects().await.unwrap();
+        assert_eq!(projects.len(), 2);
+        let p_wt = projects.iter().find(|p| p.name == "proj-worktree").unwrap();
+        let p_sh = projects.iter().find(|p| p.name == "proj-shared").unwrap();
+        assert_eq!(p_wt.workspace_policy, WorkspacePolicy::WorktreePerSession);
+        assert_eq!(p_sh.workspace_policy, WorkspacePolicy::Shared);
+
+        srv_task.abort();
+        mgr_task.abort();
+    }
+
+    #[tokio::test]
+    async fn unhandled_keys_preserve_active_modals() {
+        let dir = tempfile::tempdir().unwrap();
+        let client = ApiClient::new(dir.path().join("unused.sock"));
+        let mut app = App::new();
+        let unhandled = KeyEvent::new(KeyCode::Home, KeyModifiers::NONE);
+
+        for modal in [
+            Modal::Approval {
+                interaction_id: Id::from("i1"),
+                tool_name: Some("bash".into()),
+                prompt: "Run?".into(),
+            },
+            Modal::SessionInfo {
+                session_id: Id::from("s1"),
+            },
+            Modal::RegisterProject {
+                name: "p".into(),
+                repo_path: "/tmp".into(),
+                policy_index: 0,
+                active_field: 0,
+                error: None,
+            },
+            Modal::ConfirmRemoveProject {
+                project_id: Id::from("p1"),
+                name: "proj".into(),
+            },
+            Modal::SetDefaultWorkingDir {
+                input: "/tmp".into(),
+                error: None,
+            },
+        ] {
+            app.active_modal = Some(modal);
+            handle_key(&mut app, &client, unhandled).await.unwrap();
+            assert!(app.active_modal.is_some(), "unhandled key dropped modal");
+        }
+
+        // Key with empty key_event_to_string (e.g., bare modifier) must preserve ChangeKeybind modal.
+        app.active_modal = Some(Modal::ChangeKeybind {
+            action_name: "help".into(),
+            action_label: "Help".into(),
+            current_key: "?".into(),
+        });
+        let modifier_only = KeyEvent::new(
+            KeyCode::Modifier(crossterm::event::ModifierKeyCode::LeftShift),
+            KeyModifiers::SHIFT,
+        );
+        handle_key(&mut app, &client, modifier_only).await.unwrap();
+        assert!(matches!(
+            app.active_modal,
+            Some(Modal::ChangeKeybind { .. })
+        ));
+    }
+
+    #[test]
+    fn split_pane_geometry_maps_columns_to_left_and_right_panes() {
+        let mut app = App::new();
+        let left_id = Id::from("sess-left");
+        let right_id = Id::from("sess-right");
+        app.session_detail_id = Some(left_id.clone());
+        app.split_session_id = Some(right_id.clone());
+
+        let panes = crate::views::session_detail::pane_geometries(&app, 81, 24);
+        assert_eq!(panes.len(), 2);
+        assert_eq!(panes[0].rect.width, 40);
+        assert_eq!(panes[1].rect.x, 41);
+        assert_eq!(panes[1].rect.width, 40);
+
+        let hit_left = pane_at_column(&app, 81, 24, 10).unwrap();
+        assert_eq!(hit_left.session_id, left_id);
+
+        let hit_right = pane_at_column(&app, 81, 24, 55).unwrap();
+        assert_eq!(hit_right.session_id, right_id);
+
+        let by_target = pane_for_session(&app, 81, 24, Some("sess-right")).unwrap();
+        assert_eq!(by_target.session_id, right_id);
+        assert_eq!(by_target.rect.x, 41);
     }
 }

@@ -15,9 +15,43 @@
 //!  - Controlled session hand-off & restart requirement for Antigravity
 
 use chrono::Utc;
-use std::time::Duration;
+use std::{
+    ffi::OsString,
+    sync::{Mutex, MutexGuard},
+    time::Duration,
+};
 use tempfile::tempdir;
 use tokio::sync::broadcast;
+
+static ENV_LOCK: Mutex<()> = Mutex::new(());
+
+struct EnvGuard {
+    _lock: MutexGuard<'static, ()>,
+    key: &'static str,
+    prev: Option<OsString>,
+}
+
+impl EnvGuard {
+    fn set(key: &'static str, val: &std::path::Path) -> Self {
+        let lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let prev = std::env::var_os(key);
+        std::env::set_var(key, val);
+        Self {
+            _lock: lock,
+            key,
+            prev,
+        }
+    }
+}
+
+impl Drop for EnvGuard {
+    fn drop(&mut self) {
+        match &self.prev {
+            Some(v) => std::env::set_var(self.key, v),
+            None => std::env::remove_var(self.key),
+        }
+    }
+}
 
 use ac_cli::{client::DaemonClient, launcher::is_antigravity_account};
 use ac_core::{
@@ -106,7 +140,7 @@ async fn test_agy_zero_accounts_detection() {
     let accounts = client.list_accounts().await.unwrap();
     let agy_accounts: Vec<_> = accounts
         .into_iter()
-        .filter(|a| is_antigravity_account(a))
+        .filter(is_antigravity_account)
         .collect();
     assert_eq!(
         agy_accounts.len(),
@@ -132,7 +166,7 @@ async fn test_agy_one_account_automatic_selection() {
     let accounts = client.list_accounts().await.unwrap();
     let agy_accounts: Vec<_> = accounts
         .into_iter()
-        .filter(|a| is_antigravity_account(a))
+        .filter(is_antigravity_account)
         .collect();
     assert_eq!(agy_accounts.len(), 1);
 
@@ -270,7 +304,7 @@ async fn test_agy_concurrency_limit_check() {
 #[tokio::test]
 async fn test_credential_persistence_and_zero_secret_leakage() {
     let tmp = tempdir().unwrap();
-    std::env::set_var("XDG_CONFIG_HOME", tmp.path());
+    let _xdg = EnvGuard::set("XDG_CONFIG_HOME", tmp.path());
 
     let label = "Personal Google";
     let token = ac_core::agy_auth::AgyToken::from_native(serde_json::json!({

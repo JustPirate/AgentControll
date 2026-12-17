@@ -12,7 +12,7 @@ use crate::{
     app::App,
     launch::{
         self, split_input, StartSessionForm, FIELD_ACCOUNT, FIELD_BUTTONS, FIELD_CONV_ID,
-        FIELD_DIR, FIELD_EXEC_MODE, FIELD_MODEL, FIELD_PERM_MODE,
+        FIELD_DIR, FIELD_EXEC_MODE, FIELD_MODEL, FIELD_PERM_MODE, FIELD_PRESET,
     },
 };
 
@@ -26,7 +26,12 @@ pub fn render(f: &mut Frame, app: &App, form: &StartSessionForm) {
     if f.area().width == 0 || f.area().height == 0 {
         return;
     }
-    let area = centered(74, 31, f.area());
+    let height = if form.preset_sandbox.is_some() {
+        35
+    } else {
+        34
+    };
+    let area = centered(74, height, f.area());
     f.render_widget(Clear, area);
     let dim = Style::default().fg(Color::DarkGray);
     let label = |i: usize, t: &'static str| {
@@ -73,10 +78,21 @@ pub fn render(f: &mut Frame, app: &App, form: &StartSessionForm) {
         ])
     };
 
-    let accounts = launch::agy_accounts(app);
+    let accounts = launch::compatible_accounts(app, &form.preset_agent_type);
     let account = match accounts.get(form.account_index) {
         Some(a) => a.label.clone(),
-        None => "+ Add Antigravity Account".into(),
+        None if launch::is_agy_agent(&form.preset_agent_type) => "+ Add Antigravity Account".into(),
+        None if launch::is_shell_agent(&form.preset_agent_type) => "(none required)".into(),
+        None => "(auto / none)".into(),
+    };
+    let agent_display = if launch::is_agy_agent(&form.preset_agent_type) {
+        "Antigravity (agy CLI)".to_string()
+    } else if launch::is_claude_agent(&form.preset_agent_type) {
+        "Claude Code (claude CLI)".to_string()
+    } else if launch::is_shell_agent(&form.preset_agent_type) {
+        "Shell / PTY".to_string()
+    } else {
+        form.preset_agent_type.clone()
     };
     let exec_mode = form.exec_mode();
     let perm_mode = form.perm_mode();
@@ -88,7 +104,7 @@ pub fn render(f: &mut Frame, app: &App, form: &StartSessionForm) {
 
     let mut lines = vec![
         Line::from(""),
-        // Agent (Fixed display)
+        // Agent (Fixed display, updated by preset)
         Line::from(vec![
             Span::raw(" "),
             Span::styled(
@@ -100,7 +116,7 @@ pub fn render(f: &mut Frame, app: &App, form: &StartSessionForm) {
         ]),
         Line::from(vec![
             Span::raw("   "),
-            Span::styled("Antigravity (agy CLI)", Style::default().fg(Color::Cyan)),
+            Span::styled(agent_display, Style::default().fg(Color::Cyan)),
         ]),
         Line::from(""),
         // Account
@@ -205,6 +221,46 @@ pub fn render(f: &mut Frame, app: &App, form: &StartSessionForm) {
     lines.push(conv_line);
     lines.push(Line::from(""));
 
+    // Preset selector
+    let sandbox_badge = match &form.preset_sandbox {
+        Some(sb) if sb.enabled => {
+            if sb.allow_network {
+                " [sandbox: active]"
+            } else {
+                " [sandbox: active, offline]"
+            }
+        }
+        Some(_) => " [sandbox: off]",
+        None => "",
+    };
+    let preset_display = match &form.preset_name {
+        Some(name) => format!("{name} ({}){sandbox_badge}", form.preset_agent_type),
+        None => "(none)".to_string(),
+    };
+    lines.push(Line::from(vec![
+        Span::raw(" "),
+        label(FIELD_PRESET, "Preset"),
+        Span::styled(" (optional)", dim),
+    ]));
+    lines.push(value(FIELD_PRESET, preset_display));
+    if let Some(ref sb) = form.preset_sandbox {
+        let (sb_text, sb_style) = if sb.enabled {
+            let net = if sb.allow_network {
+                "network allowed"
+            } else {
+                "network isolated"
+            };
+            (
+                format!("   Sandbox: active ({:?}, {net})", sb.backend),
+                Style::default().fg(Color::Green),
+            )
+        } else {
+            ("   Sandbox: off".to_string(), dim)
+        };
+        lines.push(Line::from(Span::styled(sb_text, sb_style)));
+    }
+    lines.push(Line::from(""));
+
     if let Some(e) = &form.error {
         lines.push(Line::from(Span::styled(
             format!(" {e}"),
@@ -237,11 +293,18 @@ pub fn render(f: &mut Frame, app: &App, form: &StartSessionForm) {
         dim,
     )));
 
+    let title = if launch::is_agy_agent(&form.preset_agent_type) {
+        " Start Antigravity Session "
+    } else if launch::is_claude_agent(&form.preset_agent_type) {
+        " Start Claude Code Session "
+    } else {
+        " Start Session "
+    };
     let block = Block::default()
         .borders(Borders::ALL)
         .border_style(Style::default().fg(Color::Cyan))
         .title(Span::styled(
-            " Start Antigravity Session ",
+            title,
             Style::default()
                 .fg(Color::Cyan)
                 .add_modifier(Modifier::BOLD),

@@ -33,16 +33,33 @@ pub fn ensure_credentials_dir() -> Result<PathBuf> {
     if !dir.exists() {
         fs::create_dir_all(&dir)
             .with_context(|| format!("creating credentials dir at {}", dir.display()))?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = fs::set_permissions(&dir, fs::Permissions::from_mode(0o700));
-        }
+        let _ = crate::platform::paths::set_private_dir(&dir);
     }
     Ok(dir)
 }
 
-/// Save a generic (non-Antigravity) provider credential.
+/// Validate an identifier component used in credential filenames.
+fn validate_cred_component(s: &str, kind: &str) -> Result<()> {
+    if s.is_empty()
+        || !s
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+    {
+        anyhow::bail!("invalid {kind} for credential storage");
+    }
+    Ok(())
+}
+
+/// Read and parse a generic credential file from disk.
+pub fn load_credential(path: &std::path::Path) -> Result<AccountCredential> {
+    let content = fs::read_to_string(path)
+        .with_context(|| format!("reading credential file {}", path.display()))?;
+    let cred: AccountCredential = serde_json::from_str(&content)
+        .with_context(|| format!("parsing credential file {}", path.display()))?;
+    Ok(cred)
+}
+
+/// Save a generic (non-Antigravity) provider credential atomically with private permissions.
 pub fn save_credential(
     provider: &str,
     cred_id: &str,
@@ -53,6 +70,9 @@ pub fn save_credential(
     if matches!(provider, "agy" | "antigravity") {
         anyhow::bail!("Antigravity credentials must be saved through agy_auth");
     }
+    validate_cred_component(provider, "provider")?;
+    validate_cred_component(cred_id, "credential id")?;
+
     let dir = ensure_credentials_dir()?;
     let path = dir.join(format!("{provider}_{cred_id}.json"));
 
@@ -65,14 +85,18 @@ pub fn save_credential(
         created_at: Utc::now().to_rfc3339(),
     };
 
-    let content = serde_json::to_string_pretty(&cred)?;
-    fs::write(&path, content)?;
-
-    #[cfg(unix)]
+    let content = serde_json::to_vec_pretty(&cred)?;
+    let tmp = dir.join(format!(".{provider}_{cred_id}.tmp-{}", ulid::Ulid::new()));
     {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = fs::set_permissions(&path, fs::Permissions::from_mode(0o600));
+        let mut f = crate::platform::paths::open_private_create_new(&tmp)?;
+        std::io::Write::write_all(&mut f, &content)?;
+        f.sync_all()?;
     }
+    if let Err(e) = fs::rename(&tmp, &path) {
+        let _ = fs::remove_file(&tmp);
+        return Err(e.into());
+    }
+    let _ = crate::platform::paths::set_private_file(&path);
 
     Ok(format!("ref:{provider}:{cred_id}"))
 }

@@ -21,7 +21,7 @@ pub async fn check_agy(doctor: &Doctor, checks: &mut Vec<CheckResult>) {
             "agy.binary",
             "Antigravity CLI (agy) executable resolution",
             "No `agy` executable found on system",
-            "Install the official Google Antigravity CLI (`agy`) and ensure it is accessible in ~/.local/bin or PATH.",
+            "Install the official Google Antigravity CLI (`agy`) and ensure it is accessible in ~/.local/bin, %LOCALAPPDATA%, or PATH.",
         ));
         return;
     }
@@ -42,7 +42,7 @@ pub async fn check_agy(doctor: &Doctor, checks: &mut Vec<CheckResult>) {
         size_mb,
         size_bytes,
         if path_matches.is_empty() {
-            "none (resolved via HOME fallback)".to_string()
+            "none (resolved via home/local fallback)".to_string()
         } else {
             format!("{}", path_matches.len())
         }
@@ -111,8 +111,8 @@ fn inspect_binary_nature(path: &Path) -> (bool, u64) {
     if size < 25 * 1024 * 1024 {
         if let Ok(bytes) = std::fs::read(path) {
             // Check for AgentControll signatures
-            let signature = b"AgentControll".iter().cloned().collect::<Vec<u8>>();
-            let socket_sig = b"agentcontrol.sock".iter().cloned().collect::<Vec<u8>>();
+            let signature = b"AgentControll".to_vec();
+            let socket_sig = b"agentcontrol.sock".to_vec();
             if contains_subslice(&bytes, &signature) || contains_subslice(&bytes, &socket_sig) {
                 return (true, size);
             }
@@ -139,28 +139,57 @@ async fn run_agy_version(bin_path: &Path) -> Result<String, String> {
     }
 
     let timeout_duration = Duration::from_secs(2);
-    let child = cmd
+    let mut child = cmd
         .spawn()
         .map_err(|e| format!("cannot spawn {}: {e}", bin_path.display()))?;
 
-    match tokio::time::timeout(timeout_duration, child.wait_with_output()).await {
-        Ok(Ok(output)) => {
-            if output.status.success() {
-                let out_str = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    let mut stdout_pipe = child.stdout.take();
+    let mut stderr_pipe = child.stderr.take();
+    let stdout_task = tokio::spawn(async move {
+        use tokio::io::AsyncReadExt;
+        let mut buf = Vec::new();
+        if let Some(ref mut s) = stdout_pipe {
+            let _ = s.read_to_end(&mut buf).await;
+        }
+        buf
+    });
+    let stderr_task = tokio::spawn(async move {
+        use tokio::io::AsyncReadExt;
+        let mut buf = Vec::new();
+        if let Some(ref mut s) = stderr_pipe {
+            let _ = s.read_to_end(&mut buf).await;
+        }
+        buf
+    });
+
+    match tokio::time::timeout(timeout_duration, child.wait()).await {
+        Ok(Ok(status)) => {
+            let stdout = stdout_task.await.unwrap_or_default();
+            let stderr = stderr_task.await.unwrap_or_default();
+            if status.success() {
+                let out_str = String::from_utf8_lossy(&stdout).trim().to_string();
                 if !out_str.is_empty() {
                     Ok(out_str)
                 } else {
-                    Ok(String::from_utf8_lossy(&output.stderr).trim().to_string())
+                    Ok(String::from_utf8_lossy(&stderr).trim().to_string())
                 }
             } else {
-                let err_str = String::from_utf8_lossy(&output.stderr).trim().to_string();
+                let err_str = String::from_utf8_lossy(&stderr).trim().to_string();
                 Err(format!(
                     "Process exited with status {}: {}",
-                    output.status, err_str
+                    status, err_str
                 ))
             }
         }
-        Ok(Err(e)) => Err(format!("I/O error during version check: {e}")),
-        Err(_) => Err("Timed out waiting for `agy --version` after 2 seconds".into()),
+        Ok(Err(e)) => {
+            let _ = child.kill().await;
+            let _ = child.wait().await;
+            Err(format!("I/O error during version check: {e}"))
+        }
+        Err(_) => {
+            let _ = child.kill().await;
+            let _ = child.wait().await;
+            Err("Timed out waiting for `agy --version` after 2 seconds".into())
+        }
     }
 }

@@ -65,8 +65,7 @@ pub fn matches_key(key: &KeyEvent, spec: &str) -> bool {
     // Split on '+' except when '+' is the key itself at the end (e.g. "Ctrl++")
     let (mod_tokens, key_token) = if spec == "+" || spec == "++" {
         (Vec::new(), "+")
-    } else if spec.ends_with("++") {
-        let prefix = &spec[..spec.len() - 2];
+    } else if let Some(prefix) = spec.strip_suffix("++") {
         (prefix.split('+').collect::<Vec<_>>(), "+")
     } else {
         let mut tokens: Vec<&str> = spec.split('+').collect();
@@ -93,6 +92,12 @@ pub fn matches_key(key: &KeyEvent, spec: &str) -> bool {
     if need_alt != key.modifiers.contains(KeyModifiers::ALT) {
         return false;
     }
+
+    if need_shift && key_token.eq_ignore_ascii_case("tab") {
+        return key.code == KeyCode::BackTab
+            || (key.code == KeyCode::Tab && key.modifiers.contains(KeyModifiers::SHIFT));
+    }
+
     if need_shift && !key.modifiers.contains(KeyModifiers::SHIFT) {
         return false;
     }
@@ -161,10 +166,8 @@ pub fn matches_action(
                 return true;
             }
         }
-        "remove_session" => {
-            if spec == "d" && key.code == KeyCode::Delete {
-                return true;
-            }
+        "remove_session" if spec == "d" && key.code == KeyCode::Delete => {
+            return true;
         }
         _ => {}
     }
@@ -213,5 +216,16 @@ mod tests {
 
         let alt_s = KeyEvent::new(KeyCode::Char('s'), KeyModifiers::ALT);
         assert!(matches_key(&alt_s, "Alt+S"));
+
+        // BackTab emitted without SHIFT (and with SHIFT) must match "Shift+Tab"
+        let backtab_plain = KeyEvent::new(KeyCode::BackTab, KeyModifiers::NONE);
+        let backtab_shift = KeyEvent::new(KeyCode::BackTab, KeyModifiers::SHIFT);
+        let tab_shift = KeyEvent::new(KeyCode::Tab, KeyModifiers::SHIFT);
+        let tab_plain = KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE);
+        assert!(matches_key(&backtab_plain, "Shift+Tab"));
+        assert!(matches_key(&backtab_shift, "Shift+Tab"));
+        assert!(matches_key(&tab_shift, "Shift+Tab"));
+        assert!(!matches_key(&tab_plain, "Shift+Tab"));
+        assert!(!matches_key(&backtab_plain, "Tab"));
     }
 }

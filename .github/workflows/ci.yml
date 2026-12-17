@@ -39,17 +39,53 @@ jobs:
         run: cargo fmt --check
 
       - name: Compilation & Lint Check
+        env:
+          RUSTFLAGS: "-D warnings"
         run: cargo check --workspace --all-targets
 
       - name: Clippy Warnings
-        run: cargo clippy --workspace --all-targets
+        run: cargo clippy --workspace --all-targets -- -D warnings
 
       - name: Test Suite
         run: cargo test --workspace
 
+  rust-windows:
+    name: Rust Windows Check & Test
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo registry & target
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+            target/
+          key: ${{ runner.os }}-cargo-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-cargo-
+
+      - name: Compilation & Lint Check (Windows)
+        env:
+          RUSTFLAGS: "-D warnings"
+        run: cargo check --workspace --all-targets
+
+      - name: Test Suite (Windows)
+        run: cargo test --workspace
+
   npm-package:
-    name: NPM Package Tests
-    runs-on: ubuntu-latest
+    name: NPM Package Tests (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -60,6 +96,5 @@ jobs:
           node-version: '20'
 
       - name: Run NPM tests
-        run: |
-          cd packages/agent-control
-          npm test
+        working-directory: packages/agent-control
+        run: npm test

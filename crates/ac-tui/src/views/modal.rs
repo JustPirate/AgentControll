@@ -323,13 +323,14 @@ pub fn render(f: &mut Frame, app: &App) {
                             let total_cols = matrix.len();
                             for y in (0..total_cols).step_by(2) {
                                 let mut spans = vec![Span::raw("   ")];
-                                for x in 0..total_cols {
-                                    let top = matrix[y][x];
-                                    let bottom = if y + 1 < total_cols {
-                                        matrix[y + 1][x]
-                                    } else {
-                                        false
-                                    };
+                                let bottom_iter = matrix
+                                    .get(y + 1)
+                                    .into_iter()
+                                    .flat_map(|row| row.iter().copied())
+                                    .chain(std::iter::repeat(false));
+                                for (&top, bottom) in
+                                    matrix[y].iter().take(total_cols).zip(bottom_iter)
+                                {
                                     let (fg, bg) = match (top, bottom) {
                                         (true, true) => (Color::Black, Color::Black),
                                         (true, false) => (Color::Black, Color::White),
@@ -792,6 +793,7 @@ pub fn render(f: &mut Frame, app: &App) {
                 Line::from("  ↑ / ↓, j / k      Navigate items / table rows"),
                 Line::from(format!("  {quit_k:<17} Quit Agent Control TUI")),
                 Line::from(format!("  {ref_k:<17} Refresh daemon state and sessions")),
+                Line::from("  Shift+P           Open session presets picker"),
                 Line::from("  ?                 Open this help modal"),
                 Line::from(""),
                 Line::from(Span::styled("Session Terminal View:", Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD))),
@@ -1080,7 +1082,10 @@ pub fn render(f: &mut Frame, app: &App) {
             };
 
             let provider_display = Span::styled(
-                format!("{} (press Tab/Space to change: agy, claude, pty)", provider),
+                format!(
+                    "{} (press Space or a/c/p to change: agy, claude, pty)",
+                    provider
+                ),
                 if *active_field == 1 {
                     Style::default()
                         .fg(Color::Yellow)
@@ -1111,6 +1116,16 @@ pub fn render(f: &mut Frame, app: &App) {
                     .add_modifier(Modifier::BOLD)
             } else {
                 Style::default().fg(Color::DarkGray)
+            };
+
+            let (m0_label, m1_label, m2_label) = match provider.as_str() {
+                "claude" => ("1: OAuth Profile", "2: API Key", "3: N/A"),
+                "pty" => ("1: N/A", "2: Token / Key", "3: Host-managed"),
+                _ => (
+                    "1: Browser Sign-in",
+                    "2: Token / Key",
+                    "3: Detected Session",
+                ),
             };
 
             let mut lines = vec![
@@ -1156,25 +1171,25 @@ pub fn render(f: &mut Frame, app: &App) {
                     ),
                     Span::styled(
                         if *auth_method == 0 {
-                            "[● 1: Browser Sign-in] "
+                            format!("[● {m0_label}] ")
                         } else {
-                            "[○ 1: Browser Sign-in] "
+                            format!("[○ {m0_label}] ")
                         },
                         m0_style,
                     ),
                     Span::styled(
                         if *auth_method == 1 {
-                            "[● 2: Token / Key] "
+                            format!("[● {m1_label}] ")
                         } else {
-                            "[○ 2: Token / Key] "
+                            format!("[○ {m1_label}] ")
                         },
                         m1_style,
                     ),
                     Span::styled(
                         if *auth_method == 2 {
-                            "[● 3: Detected Session]"
+                            format!("[● {m2_label}]")
                         } else {
-                            "[○ 3: Detected Session]"
+                            format!("[○ {m2_label}]")
                         },
                         m2_style,
                     ),
@@ -1195,24 +1210,39 @@ pub fn render(f: &mut Frame, app: &App) {
 
             match *auth_method {
                 0 => {
-                    let text = if provider == "agy" {
-                        "Press [Enter] to sign in with Google in your browser. The account is added only after login succeeds."
+                    if provider == "agy" {
+                        lines.push(Line::from(vec![
+                            Span::styled("  Google Sign-in:  ", Style::default().fg(Color::DarkGray)),
+                            Span::styled(
+                                "Press [Enter] to sign in with Google in your browser. The account is added only after login succeeds.",
+                                Style::default()
+                                    .fg(Color::Yellow)
+                                    .add_modifier(Modifier::BOLD),
+                            ),
+                        ]));
+                        lines.push(Line::from(vec![Span::styled(
+                            "                   Headless machine? Use: ac login --cli",
+                            Style::default().fg(Color::DarkGray),
+                        )]));
+                    } else if provider == "claude" {
+                        lines.push(Line::from(vec![
+                            Span::styled("  OAuth Profile:   ", Style::default().fg(Color::DarkGray)),
+                            Span::styled(
+                                "Creates an isolated CLAUDE_CONFIG_DIR profile. Press [Enter] to save, then run `claude /login` in a session.",
+                                Style::default()
+                                    .fg(Color::Yellow)
+                                    .add_modifier(Modifier::BOLD),
+                            ),
+                        ]));
                     } else {
-                        "Browser sign-in is only available for Antigravity accounts."
-                    };
-                    lines.push(Line::from(vec![
-                        Span::styled("  Google Sign-in:  ", Style::default().fg(Color::DarkGray)),
-                        Span::styled(
-                            text,
-                            Style::default()
-                                .fg(Color::Yellow)
-                                .add_modifier(Modifier::BOLD),
-                        ),
-                    ]));
-                    lines.push(Line::from(vec![Span::styled(
-                        "                   Headless machine? Use: ac login --cli",
-                        Style::default().fg(Color::DarkGray),
-                    )]));
+                        lines.push(Line::from(vec![
+                            Span::styled("  Browser Sign-in: ", Style::default().fg(Color::DarkGray)),
+                            Span::styled(
+                                "Not supported for Generic PTY. Choose Token / Key (2) or Host-managed (3).",
+                                Style::default().fg(Color::Red),
+                            ),
+                        ]));
+                    }
                 }
                 1 => {
                     let token_display = if token.is_empty() {
@@ -1224,8 +1254,13 @@ pub fn render(f: &mut Frame, app: &App) {
                         Span::styled(token.as_str(), normal_style)
                     };
 
+                    let hint = match provider.as_str() {
+                        "claude" => "  Anthropic Key:   Enter API key (saved to credentials/claude_<id>.json, 0600)",
+                        "agy" => "  Antigravity:     Press [Enter] to open the Google sign-in wizard",
+                        _ => "  API Token:       Enter API token or service key (saved to credentials/pty_<id>.json, 0600)",
+                    };
                     lines.push(Line::from(vec![Span::styled(
-                        "  API Token:       Enter API token, access token, or service key",
+                        hint,
                         Style::default().fg(Color::DarkGray),
                     )]));
                     lines.push(Line::from(""));
@@ -1244,34 +1279,61 @@ pub fn render(f: &mut Frame, app: &App) {
                     ]));
                 }
                 _ => {
-                    let detected = ac_core::agy_auth::detect_local_login();
-                    if let Some((identity, _)) = detected {
+                    if provider == "pty" {
                         lines.push(Line::from(vec![
                             Span::styled(
-                                "  Local Session:   ",
+                                "  Host-managed:    ",
                                 Style::default().fg(Color::DarkGray),
                             ),
                             Span::styled(
-                                format!("Found ~/.gemini/antigravity-cli session ({})", identity),
+                                "Uses host shell environment (ref:none, no credential file stored). Press [Enter] to register.",
                                 Style::default().fg(Color::Green),
                             ),
                         ]));
-                        lines.push(Line::from(""));
-                        lines.push(Line::from(vec![Span::styled(
-                            "                   Press [Enter] to import and link this session.",
-                            Style::default().fg(Color::Yellow),
-                        )]));
-                    } else {
+                    } else if provider == "claude" {
                         lines.push(Line::from(vec![
                             Span::styled(
-                                "  Local Session:   ",
+                                "  Detected Session:",
                                 Style::default().fg(Color::DarkGray),
                             ),
                             Span::styled(
-                                "No valid local agy login found. Use browser sign-in.",
+                                " Not supported for Claude Code. Choose OAuth Profile (1) or API Key (2).",
                                 Style::default().fg(Color::Red),
                             ),
                         ]));
+                    } else {
+                        let detected = ac_core::agy_auth::detect_local_login();
+                        if let Some((identity, _)) = detected {
+                            lines.push(Line::from(vec![
+                                Span::styled(
+                                    "  Local Session:   ",
+                                    Style::default().fg(Color::DarkGray),
+                                ),
+                                Span::styled(
+                                    format!(
+                                        "Found ~/.gemini/antigravity-cli session ({})",
+                                        identity
+                                    ),
+                                    Style::default().fg(Color::Green),
+                                ),
+                            ]));
+                            lines.push(Line::from(""));
+                            lines.push(Line::from(vec![Span::styled(
+                                "                   Press [Enter] to import and link this session.",
+                                Style::default().fg(Color::Yellow),
+                            )]));
+                        } else {
+                            lines.push(Line::from(vec![
+                                Span::styled(
+                                    "  Local Session:   ",
+                                    Style::default().fg(Color::DarkGray),
+                                ),
+                                Span::styled(
+                                    "No valid local agy login found. Use browser sign-in.",
+                                    Style::default().fg(Color::Red),
+                                ),
+                            ]));
+                        }
                     }
                 }
             }
@@ -1281,7 +1343,7 @@ pub fn render(f: &mut Frame, app: &App) {
                 "────────────────────────────────────────────────────────────────────────",
             ));
             lines.push(Line::from(Span::styled(
-                " [Enter] Save Account  |  [Tab/↓] Next  |  [O] Open Google Login  |  [Esc] Cancel ",
+                " [Enter] Save / Continue  |  [Tab/↓] Next  |  [Ctrl+O] Google Login  |  [Esc] Cancel ",
                 Style::default().fg(Color::DarkGray),
             )));
 
@@ -1428,6 +1490,7 @@ pub fn render(f: &mut Frame, app: &App) {
                 "View Events",
                 "Copy Session ID",
                 "Return to Sessions",
+                "Apply / Launch Preset",
             ];
 
             let mut lines = vec![
@@ -1667,11 +1730,10 @@ pub fn render(f: &mut Frame, app: &App) {
                         .add_modifier(Modifier::BOLD),
                 ));
 
-            let policies = ["IsolatedWorktree", "ReadOnlyWorkspace", "CurrentWorkingDir"];
-            let pol_str = policies
+            let pol_str = crate::app::REGISTER_PROJECT_POLICIES
                 .get(*policy_index)
-                .copied()
-                .unwrap_or("IsolatedWorktree");
+                .map(|(_, label)| *label)
+                .unwrap_or(crate::app::REGISTER_PROJECT_POLICIES[0].1);
 
             let dim = Style::default().fg(Color::DarkGray);
             let lbl = |f_idx: usize, text: &'static str| {
@@ -1977,8 +2039,8 @@ pub fn render(f: &mut Frame, app: &App) {
 
             for (i, url) in urls.iter().enumerate().skip(start).take(end - start) {
                 let max_url_len = area.width.saturating_sub(8) as usize;
-                let display_url = if url.len() > max_url_len && max_url_len > 3 {
-                    format!("{}...", &url[..max_url_len - 3])
+                let display_url = if url.chars().count() > max_url_len && max_url_len > 3 {
+                    crate::app::truncate_chars_end(url, max_url_len, "...")
                 } else {
                     url.clone()
                 };
@@ -2106,6 +2168,93 @@ pub fn render(f: &mut Frame, app: &App) {
             ];
 
             let p = Paragraph::new(lines).block(block);
+            f.render_widget(p, area);
+        }
+
+        Modal::PresetPicker { selected_index } => {
+            let area = centered_rect_min(68, 55, 62, 16, f.area());
+            f.render_widget(Clear, area);
+
+            let block = Block::default()
+                .borders(Borders::ALL)
+                .border_style(Style::default().fg(Color::Cyan))
+                .title(Span::styled(
+                    " Session Presets ",
+                    Style::default()
+                        .fg(Color::Cyan)
+                        .add_modifier(Modifier::BOLD),
+                ));
+
+            let dim = Style::default().fg(Color::DarkGray);
+            let mut lines = vec![
+                Line::from(Span::styled(
+                    "Select a preset to launch immediately or apply to Start Session:",
+                    dim,
+                )),
+                Line::from(Span::styled(
+                    "─────────────────────────────────────────────────────────────",
+                    dim,
+                )),
+            ];
+
+            if app.presets.is_empty() {
+                lines.push(Line::from(""));
+                lines.push(Line::from(Span::styled(
+                    " No presets saved. Create one with `ac preset create <NAME>`.",
+                    Style::default().fg(Color::Yellow),
+                )));
+            } else {
+                for (idx, preset) in app.presets.iter().enumerate() {
+                    let sel = idx == *selected_index;
+                    let sb = if preset.sandbox.as_ref().is_some_and(|s| s.enabled) {
+                        "sandbox"
+                    } else {
+                        "direct"
+                    };
+                    let summary = format!(
+                        "{:<18} {:<8} {:<13} [{}]",
+                        preset.name,
+                        preset.agent_type,
+                        preset.execution_mode.label(),
+                        sb
+                    );
+                    if sel {
+                        lines.push(Line::from(vec![
+                            Span::styled(
+                                " > ",
+                                Style::default()
+                                    .fg(Color::Cyan)
+                                    .add_modifier(Modifier::BOLD),
+                            ),
+                            Span::styled(
+                                format!(" {summary} "),
+                                Style::default()
+                                    .fg(Color::Black)
+                                    .bg(Color::Cyan)
+                                    .add_modifier(Modifier::BOLD),
+                            ),
+                        ]));
+                        if let Some(ref desc) = preset.description {
+                            lines.push(Line::from(Span::styled(format!("     {desc}"), dim)));
+                        }
+                    } else {
+                        lines.push(Line::from(vec![
+                            Span::raw("   "),
+                            Span::styled(summary, Style::default().fg(Color::White)),
+                        ]));
+                    }
+                }
+            }
+
+            lines.push(Line::from(""));
+            lines.push(Line::from(Span::styled(
+                "↑↓/j/k Select   Enter Launch Preset   a Apply to Form   Esc Close",
+                dim,
+            )));
+
+            let p = Paragraph::new(lines)
+                .block(block)
+                .wrap(Wrap { trim: false });
             f.render_widget(p, area);
         }
     }

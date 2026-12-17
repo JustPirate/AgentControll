@@ -176,6 +176,10 @@ pub struct AgyLaunchOptions {
     /// a conversation belonging to another account.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source_account_id: Option<Id>,
+
+    /// Optional kernel-enforced host sandbox policy overriding `Config.sandbox`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sandbox_policy: Option<crate::sandbox::SandboxPolicy>,
 }
 
 impl AgyLaunchOptions {
@@ -207,11 +211,7 @@ impl AgyLaunchOptions {
                 return Err(format!("invalid source account id: {}", sa.0));
             }
             let s = sa.0.trim();
-            if s.is_empty()
-                || s.contains('/')
-                || s.contains('\\')
-                || s.contains("..")
-            {
+            if s.is_empty() || s.contains('/') || s.contains('\\') || s.contains("..") {
                 return Err(format!("invalid source account id: {}", sa.0));
             }
         }
@@ -317,6 +317,13 @@ impl AgyLaunchOptions {
             opts.source_account_id = Some(Id::from(sa));
         }
 
+        if let Some(sp) = v.get("sandbox_policy") {
+            if let Ok(policy) = serde_json::from_value::<crate::sandbox::SandboxPolicy>(sp.clone())
+            {
+                opts.sandbox_policy = Some(policy);
+            }
+        }
+
         opts
     }
 }
@@ -402,13 +409,11 @@ pub fn parse_models(output: &str) -> Vec<AgyModel> {
 /// List the models available to an account by running `agy models` inside the
 /// account's isolated profile (same preparation as a session launch; the
 /// credential is validated first and never passed on the command line).
-#[cfg(unix)]
 pub fn list_models(
     account_id: &Id,
     cred_ref: &str,
     timeout: Duration,
 ) -> Result<Vec<AgyModel>, String> {
-    use std::io::Read;
     let envs = crate::agy_auth::prepare_profile(account_id, cred_ref).map_err(|e| {
         e.to_string()
             .split('\n')
@@ -426,36 +431,53 @@ pub fn list_models(
         cmd.env_remove(k);
     }
     cmd.envs(envs);
-    if let Some(home) = std::env::var_os("HOME") {
-        cmd.current_dir(home);
-    }
+    cmd.current_dir(crate::platform::paths::home_dir());
     let mut child = cmd
         .spawn()
         .map_err(|e| format!("could not run agy: {}", e.kind()))?;
-    let deadline = std::time::Instant::now() + timeout;
-    loop {
-        match child.try_wait() {
-            Ok(Some(_)) => break,
-            Ok(None) if std::time::Instant::now() < deadline => {
-                std::thread::sleep(Duration::from_millis(100))
-            }
-            _ => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return Err("agy models timed out".into());
-            }
-        }
-    }
-    let mut out = String::new();
-    if let Some(mut s) = child.stdout.take() {
-        let _ = s.read_to_string(&mut out);
-    }
+    let out = collect_child_stdout_with_timeout(&mut child, timeout)?;
     let _ = crate::agy_auth::sync_profile_back(account_id, cred_ref);
     let models = parse_models(&out);
     if models.is_empty() {
         return Err("agy returned no models".into());
     }
     Ok(models)
+}
+
+fn collect_child_stdout_with_timeout(
+    child: &mut std::process::Child,
+    timeout: Duration,
+) -> Result<String, String> {
+    use std::io::Read;
+    const MAX_MODELS_STDOUT_BYTES: u64 = 512 * 1024;
+    let reader = child.stdout.take().map(|pipe| {
+        std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            let _ = pipe.take(MAX_MODELS_STDOUT_BYTES).read_to_end(&mut buf);
+            String::from_utf8_lossy(&buf).into_owned()
+        })
+    });
+    let deadline = std::time::Instant::now() + timeout;
+    let mut timed_out = false;
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => break,
+            Ok(None) if std::time::Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(50))
+            }
+            _ => {
+                timed_out = true;
+                let _ = child.kill();
+                let _ = child.wait();
+                break;
+            }
+        }
+    }
+    let out = reader.and_then(|h| h.join().ok()).unwrap_or_default();
+    if timed_out {
+        return Err("agy models timed out".into());
+    }
+    Ok(out)
 }
 
 /// Resolve a user-entered directory (absolute, relative to `cwd`, or `~/…`)
@@ -644,9 +666,11 @@ mod tests {
 
     #[test]
     fn source_account_id_serde_validate_and_args() {
-        let mut opts = AgyLaunchOptions::default();
-        opts.conversation_id = Some("conv-123".into());
-        opts.source_account_id = Some(Id("Personal Google".into()));
+        let opts = AgyLaunchOptions {
+            conversation_id: Some("conv-123".into()),
+            source_account_id: Some(Id("Personal Google".into())),
+            ..Default::default()
+        };
 
         // Never emitted on agy CLI args
         assert_eq!(opts.args(), vec!["--conversation", "conv-123"]);
@@ -682,9 +706,10 @@ mod tests {
             "acct\u{85}",
         ] {
             bad.source_account_id = Some(Id(ctrl_val.into()));
-            let err = bad
-                .validate()
-                .expect_err(&format!("expected control char rejection for {:?}", ctrl_val));
+            let err = bad.validate().expect_err(&format!(
+                "expected control char rejection for {:?}",
+                ctrl_val
+            ));
             assert!(
                 err.contains("invalid source account id"),
                 "unexpected error for {:?}: {}",
@@ -697,7 +722,10 @@ mod tests {
         let json_val = serde_json::to_value(&opts).unwrap();
         assert_eq!(json_val["source_account_id"], "Personal Google");
         let decoded = AgyLaunchOptions::from_agent_config(Some(&json_val));
-        assert_eq!(decoded.source_account_id, Some(Id("Personal Google".into())));
+        assert_eq!(
+            decoded.source_account_id,
+            Some(Id("Personal Google".into()))
+        );
 
         let default_json = serde_json::to_value(AgyLaunchOptions::default()).unwrap();
         assert!(default_json.get("source_account_id").is_none());
@@ -714,5 +742,22 @@ mod tests {
             Some(Id("acct-src-1".into()))
         );
         assert_eq!(legacy_decoded.conversation_id.as_deref(), Some("conv-456"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn collect_child_stdout_handles_output_larger_than_pipe_buffer_without_deadlock() {
+        let mut cmd = std::process::Command::new("/bin/sh");
+        // Write > 128 KiB of model-like output (larger than Linux 64 KiB pipe buffer)
+        cmd.arg("-c")
+            .arg("i=0; while [ $i -lt 6000 ]; do printf 'm-%d\\tModel %d\\n' \"$i\" \"$i\"; i=$((i+1)); done")
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::null());
+        let mut child = cmd.spawn().unwrap();
+        let out = collect_child_stdout_with_timeout(&mut child, Duration::from_secs(5)).unwrap();
+        assert!(out.len() > 64 * 1024, "expected >64KiB, got {}", out.len());
+        let models = parse_models(&out);
+        assert!(models.len() >= 100);
     }
 }

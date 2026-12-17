@@ -1,0 +1,830 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>AgentControll — Web Companion</title>
+<style>
+  :root {
+    --bg: #0d1117;
+    --surface: #161b22;
+    --surface-2: #1f2630;
+    --border: #30363d;
+    --text: #e6edf3;
+    --muted: #8b949e;
+    --accent: #58a6ff;
+    --green: #3fb950;
+    --yellow: #d29922;
+    --red: #f85149;
+    --purple: #bc8cff;
+    --mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+    --sans: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    background: var(--bg);
+    color: var(--text);
+    font-family: var(--sans);
+    font-size: 14px;
+    line-height: 1.45;
+  }
+  header {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    padding: 12px 20px;
+    background: var(--surface);
+    border-bottom: 1px solid var(--border);
+    position: sticky;
+    top: 0;
+    z-index: 10;
+  }
+  .brand {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    font-weight: 600;
+    font-size: 16px;
+  }
+  .badge {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    padding: 2px 8px;
+    border-radius: 999px;
+    font-size: 11px;
+    font-weight: 600;
+    border: 1px solid var(--border);
+    background: var(--surface-2);
+    color: var(--muted);
+  }
+  .badge.ok { color: var(--green); border-color: rgba(63,185,80,.4); }
+  .badge.warn { color: var(--yellow); border-color: rgba(210,153,34,.4); }
+  .badge.err { color: var(--red); border-color: rgba(248,81,73,.4); }
+  .controls {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    flex-wrap: wrap;
+  }
+  input, select, textarea {
+    background: var(--bg);
+    color: var(--text);
+    border: 1px solid var(--border);
+    border-radius: 6px;
+    padding: 6px 10px;
+    font-family: inherit;
+    font-size: 13px;
+  }
+  button {
+    background: var(--surface-2);
+    color: var(--text);
+    border: 1px solid var(--border);
+    border-radius: 6px;
+    padding: 6px 12px;
+    font-size: 13px;
+    cursor: pointer;
+    font-weight: 500;
+  }
+  button:hover { border-color: var(--accent); }
+  button.primary { background: #1f6feb; border-color: #388bfd; color: #fff; }
+  button.good { background: rgba(63,185,80,.15); border-color: rgba(63,185,80,.5); color: var(--green); }
+  button.danger { background: rgba(248,81,73,.15); border-color: rgba(248,81,73,.5); color: var(--red); }
+  button.sm { padding: 3px 8px; font-size: 12px; }
+
+  nav.tabs {
+    display: flex;
+    gap: 4px;
+    padding: 8px 20px 0;
+    border-bottom: 1px solid var(--border);
+    background: var(--surface);
+    overflow-x: auto;
+  }
+  nav.tabs button {
+    background: transparent;
+    border: none;
+    border-bottom: 2px solid transparent;
+    border-radius: 0;
+    padding: 8px 14px;
+    color: var(--muted);
+  }
+  nav.tabs button.active {
+    color: var(--text);
+    border-bottom-color: var(--accent);
+  }
+
+  main {
+    padding: 16px 20px 32px;
+    max-width: 1440px;
+    margin: 0 auto;
+  }
+  .grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(360px, 1fr));
+    gap: 16px;
+  }
+  .card {
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    padding: 14px 16px;
+  }
+  .card h2 {
+    margin: 0 0 10px;
+    font-size: 14px;
+    font-weight: 600;
+    color: var(--text);
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+  }
+  .stats {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));
+    gap: 10px;
+    margin-bottom: 16px;
+  }
+  .stat {
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    padding: 10px 14px;
+  }
+  .stat .label { font-size: 11px; color: var(--muted); text-transform: uppercase; letter-spacing: .04em; }
+  .stat .value { font-size: 22px; font-weight: 700; margin-top: 2px; }
+
+  table { width: 100%; border-collapse: collapse; font-size: 13px; }
+  th, td {
+    text-align: left;
+    padding: 8px 10px;
+    border-bottom: 1px solid var(--border);
+    vertical-align: top;
+  }
+  th { color: var(--muted); font-weight: 600; font-size: 12px; }
+  .mono { font-family: var(--mono); font-size: 12px; }
+  .muted { color: var(--muted); }
+
+  .state-pill {
+    display: inline-block;
+    padding: 2px 7px;
+    border-radius: 4px;
+    font-size: 11px;
+    font-weight: 600;
+    background: var(--surface-2);
+    border: 1px solid var(--border);
+  }
+  .state-working, .state-active, .state-ready { color: var(--green); border-color: rgba(63,185,80,.4); }
+  .state-waiting_for_human, .state-paused, .state-starting, .state-restarting { color: var(--yellow); border-color: rgba(210,153,34,.4); }
+  .state-crashed, .state-failed, .state-rate_limited, .state-exhausted { color: var(--red); border-color: rgba(248,81,73,.4); }
+  .state-handed_off { color: var(--purple); border-color: rgba(188,140,255,.4); }
+
+  .lineage-node {
+    padding: 8px 10px;
+    margin: 6px 0;
+    background: var(--surface-2);
+    border: 1px solid var(--border);
+    border-left: 3px solid var(--accent);
+    border-radius: 6px;
+  }
+  .lineage-children {
+    margin-left: 22px;
+    padding-left: 12px;
+    border-left: 1px dashed var(--border);
+  }
+
+  .interaction-card {
+    background: var(--surface-2);
+    border: 1px solid rgba(210,153,34,.4);
+    border-radius: 8px;
+    padding: 12px;
+    margin-bottom: 10px;
+  }
+  .event-row {
+    font-family: var(--mono);
+    font-size: 12px;
+    padding: 5px 8px;
+    border-bottom: 1px solid rgba(48,54,61,.6);
+    display: flex;
+    gap: 10px;
+    flex-wrap: wrap;
+  }
+  .diff-box {
+    background: #090c10;
+    border: 1px solid var(--border);
+    border-radius: 6px;
+    padding: 10px;
+    font-family: var(--mono);
+    font-size: 12px;
+    overflow: auto;
+    max-height: 520px;
+    white-space: pre;
+  }
+  .diff-add { color: #56d364; }
+  .diff-del { color: #ff7b72; }
+  .diff-hunk { color: #79c0ff; }
+  .diff-meta { color: var(--muted); }
+  .hidden { display: none !important; }
+  .banner {
+    background: rgba(248,81,73,.12);
+    border: 1px solid rgba(248,81,73,.4);
+    color: #ffa198;
+    padding: 10px 14px;
+    border-radius: 8px;
+    margin-bottom: 14px;
+  }
+</style>
+</head>
+<body>
+<header>
+  <div class="brand">
+    <span>AgentControll</span>
+    <span id="versionBadge" class="badge">v...</span>
+    <span id="wsBadge" class="badge warn">WS: connecting</span>
+  </div>
+  <div class="controls">
+    <div id="authBox" class="controls hidden">
+      <input id="tokenInput" type="password" placeholder="Access token" autocomplete="off">
+      <button id="tokenSaveBtn" class="primary sm">Authenticate</button>
+    </div>
+    <button id="refreshBtn">Refresh</button>
+  </div>
+</header>
+
+<nav class="tabs" id="tabBar">
+  <button class="active" data-tab="overview">Overview &amp; Lineage</button>
+  <button data-tab="interactions">Approvals &amp; Questions <span id="pendingCount" class="badge">0</span></button>
+  <button data-tab="diff">Diff Inspector</button>
+  <button data-tab="events">Live Events</button>
+  <button data-tab="resources">Accounts, Projects &amp; Presets</button>
+</nav>
+
+<main>
+  <div id="errorBanner" class="banner hidden"></div>
+
+  <div class="stats">
+    <div class="stat"><div class="label">Sessions</div><div class="value" id="statSessions">0</div></div>
+    <div class="stat"><div class="label">Pending Human</div><div class="value" id="statPending">0</div></div>
+    <div class="stat"><div class="label">Accounts</div><div class="value" id="statAccounts">0</div></div>
+    <div class="stat"><div class="label">Projects</div><div class="value" id="statProjects">0</div></div>
+    <div class="stat"><div class="label">Presets</div><div class="value" id="statPresets">0</div></div>
+  </div>
+
+  <!-- TAB: OVERVIEW -->
+  <section id="tab-overview">
+    <div class="card" style="margin-bottom:16px">
+      <h2>Quick Launch Session</h2>
+      <div class="controls">
+        <select id="launchAgent">
+          <option value="agy">Antigravity (agy)</option>
+          <option value="claude">Claude Code</option>
+          <option value="pty">PTY / Shell</option>
+        </select>
+        <select id="launchPreset"><option value="">(No preset)</option></select>
+        <input id="launchTask" type="text" placeholder="Task description..." style="min-width:260px;flex:1">
+        <input id="launchDir" type="text" placeholder="Working dir (optional)" style="min-width:180px">
+        <button id="launchBtn" class="primary">Launch Session</button>
+      </div>
+    </div>
+
+    <div class="grid">
+      <div class="card">
+        <h2>Sessions <span class="muted mono" id="uptimeLabel"></span></h2>
+        <div style="overflow-x:auto">
+          <table>
+            <thead><tr><th>ID</th><th>Agent</th><th>State</th><th>Task</th><th>Actions</th></tr></thead>
+            <tbody id="sessionsBody"></tbody>
+          </table>
+        </div>
+      </div>
+
+      <div class="card">
+        <h2>Session Lineage Graph</h2>
+        <div id="lineageTree" class="muted">No sessions yet.</div>
+      </div>
+    </div>
+  </section>
+
+  <!-- TAB: INTERACTIONS -->
+  <section id="tab-interactions" class="hidden">
+    <div class="card">
+      <h2>Pending Approvals &amp; Agent Questions</h2>
+      <div id="interactionsList" class="muted">No pending interactions.</div>
+    </div>
+  </section>
+
+  <!-- TAB: DIFF -->
+  <section id="tab-diff" class="hidden">
+    <div class="card">
+      <h2>
+        <span>Workspace Git Diff Inspector</span>
+        <span class="controls">
+          <select id="diffSessionSelect"></select>
+          <button id="loadDiffBtn" class="sm primary">Load Diff</button>
+        </span>
+      </h2>
+      <div id="diffMeta" class="muted mono" style="margin-bottom:8px">Select a session to inspect workspace changes.</div>
+      <div id="diffStatus" class="diff-box hidden" style="max-height:140px;margin-bottom:10px"></div>
+      <div id="diffOutput" class="diff-box">No diff loaded.</div>
+    </div>
+  </section>
+
+  <!-- TAB: EVENTS -->
+  <section id="tab-events" class="hidden">
+    <div class="card">
+      <h2>
+        <span>Live Event Stream</span>
+        <button id="clearEventsBtn" class="sm">Clear</button>
+      </h2>
+      <div id="eventsStream" style="max-height:540px;overflow-y:auto"></div>
+    </div>
+  </section>
+
+  <!-- TAB: RESOURCES -->
+  <section id="tab-resources" class="hidden">
+    <div class="grid">
+      <div class="card">
+        <h2>Accounts</h2>
+        <table>
+          <thead><tr><th>Label</th><th>Provider</th><th>State</th><th>Load</th><th>Tags</th></tr></thead>
+          <tbody id="accountsBody"></tbody>
+        </table>
+      </div>
+      <div class="card">
+        <h2>Projects</h2>
+        <table>
+          <thead><tr><th>Name</th><th>Repository</th><th>Policy</th></tr></thead>
+          <tbody id="projectsBody"></tbody>
+        </table>
+      </div>
+      <div class="card">
+        <h2>Session Presets</h2>
+        <table>
+          <thead><tr><th>Name</th><th>Agent</th><th>Mode</th><th>Sandbox</th><th>Action</th></tr></thead>
+          <tbody id="presetsBody"></tbody>
+        </table>
+      </div>
+    </div>
+  </section>
+</main>
+
+<script>
+(function() {
+  const qs = new URLSearchParams(window.location.search);
+  let token = qs.get("token") || sessionStorage.getItem("ac_web_token") || "";
+  if (qs.get("token")) {
+    sessionStorage.setItem("ac_web_token", token);
+  }
+
+  let overview = { sessions: [], accounts: [], projects: [], presets: [], pending_interactions: [], recent_events: [] };
+  let liveEvents = [];
+  let ws = null;
+  let activeTab = "overview";
+
+  function esc(v) {
+    return String(v ?? "").replace(/[&<>"']/g, c => ({ "&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;" }[c]));
+  }
+  function shortId(id) {
+    const s = String(id || "");
+    return s.length > 12 ? s.slice(0, 10) + "…" : s;
+  }
+  function showError(msg) {
+    const el = document.getElementById("errorBanner");
+    if (!msg) { el.classList.add("hidden"); el.textContent = ""; return; }
+    el.textContent = msg;
+    el.classList.remove("hidden");
+  }
+  function authHeaders(extra) {
+    const h = Object.assign({}, extra || {});
+    if (token) h["Authorization"] = "Bearer " + token;
+    return h;
+  }
+  async function apiGet(path) {
+    const res = await fetch(path, { headers: authHeaders() });
+    if (res.status === 401) {
+      document.getElementById("authBox").classList.remove("hidden");
+      throw new Error("Authentication required (enter token above)");
+    }
+    const data = await res.json();
+    if (!res.ok) throw new Error(data?.error?.message || ("HTTP " + res.status));
+    return data;
+  }
+  async function rpc(cmd, params) {
+    const res = await fetch("/api/rpc", {
+      method: "POST",
+      headers: authHeaders({ "Content-Type": "application/json" }),
+      body: JSON.stringify({ v: 1, id: "web-" + Date.now(), cmd, params: params || {} })
+    });
+    if (res.status === 401) {
+      document.getElementById("authBox").classList.remove("hidden");
+      throw new Error("Authentication required");
+    }
+    const data = await res.json();
+    if (!data.ok) throw new Error(data?.error?.message || "RPC error");
+    return data.result || {};
+  }
+
+  async function refreshHealth() {
+    try {
+      const h = await fetch("/api/health").then(r => r.json());
+      document.getElementById("versionBadge").textContent = "v" + (h.version || "?");
+      document.getElementById("uptimeLabel").textContent = "uptime " + (h.uptime_seconds || 0) + "s";
+      if (h.auth_required && !token) {
+        document.getElementById("authBox").classList.remove("hidden");
+      }
+    } catch (_) {}
+  }
+
+  let overviewRefreshTimer = null;
+  let overviewFetchSeq = 0;
+
+  function scheduleRefreshOverview() {
+    if (overviewRefreshTimer) clearTimeout(overviewRefreshTimer);
+    overviewRefreshTimer = setTimeout(() => {
+      overviewRefreshTimer = null;
+      refreshOverview();
+    }, 250);
+  }
+
+  async function refreshOverview() {
+    const seq = ++overviewFetchSeq;
+    try {
+      showError("");
+      const next = await apiGet("/api/overview");
+      if (seq < overviewFetchSeq) return;
+      overview = next;
+      if (liveEvents.length === 0 && Array.isArray(overview.recent_events)) {
+        liveEvents = overview.recent_events.slice(-100);
+      }
+      renderAll();
+    } catch (e) {
+      if (seq === overviewFetchSeq) showError(e.message);
+    }
+  }
+
+  function renderAll() {
+    const sessions = overview.sessions || [];
+    const accounts = overview.accounts || [];
+    const projects = overview.projects || [];
+    const presets = overview.presets || [];
+    const pending = overview.pending_interactions || [];
+
+    document.getElementById("statSessions").textContent = sessions.length;
+    document.getElementById("statPending").textContent = pending.length;
+    document.getElementById("pendingCount").textContent = pending.length;
+    document.getElementById("statAccounts").textContent = accounts.length;
+    document.getElementById("statProjects").textContent = projects.length;
+    document.getElementById("statPresets").textContent = presets.length;
+
+    // Sessions table
+    const sb = document.getElementById("sessionsBody");
+    sb.innerHTML = sessions.map(s => {
+      const st = String(s.state || "unknown");
+      const active = ["starting","working","waiting_for_human","paused","rate_limited","restarting"].includes(st);
+      const btns = [];
+      if (st === "idle") btns.push(`<button class="sm good" data-act="start" data-id="${esc(s.id)}">Start</button>`);
+      if (st === "working") btns.push(`<button class="sm" data-act="pause" data-id="${esc(s.id)}">Pause</button>`);
+      if (st === "paused" || st === "stopped" || st === "crashed") btns.push(`<button class="sm good" data-act="resume" data-id="${esc(s.id)}">Resume</button>`);
+      if (active) btns.push(`<button class="sm danger" data-act="stop" data-id="${esc(s.id)}">Stop</button>`);
+      btns.push(`<button class="sm" data-act="diff" data-id="${esc(s.id)}">Diff</button>`);
+      return `<tr>
+        <td class="mono" title="${esc(s.id)}">${esc(shortId(s.id))}</td>
+        <td class="mono">${esc(s.agent_type)}</td>
+        <td><span class="state-pill state-${esc(st)}">${esc(st)}</span></td>
+        <td>${esc((s.task_description || "").slice(0, 70))}</td>
+        <td class="controls">${btns.join("")}</td>
+      </tr>`;
+    }).join("") || `<tr><td colspan="5" class="muted">No sessions.</td></tr>`;
+
+    // Lineage tree
+    const byId = new Map(sessions.map(s => [s.id, s]));
+    const childrenMap = new Map();
+    const roots = [];
+    for (const s of sessions) {
+      if (s.predecessor_id && byId.has(s.predecessor_id)) {
+        if (!childrenMap.has(s.predecessor_id)) childrenMap.set(s.predecessor_id, []);
+        childrenMap.get(s.predecessor_id).push(s);
+      } else {
+        roots.push(s);
+      }
+    }
+    const visited = new Set();
+    function renderNode(s) {
+      if (visited.has(s.id)) return "";
+      visited.add(s.id);
+      const kids = childrenMap.get(s.id) || [];
+      return `<div class="lineage-node">
+        <div><strong>${esc(shortId(s.id))}</strong> <span class="state-pill state-${esc(s.state)}">${esc(s.state)}</span> <span class="mono muted">${esc(s.agent_type)}</span></div>
+        <div class="muted" style="font-size:12px">${esc((s.task_description || "").slice(0, 90))}</div>
+        ${kids.length ? `<div class="lineage-children">${kids.map(renderNode).join("")}</div>` : ""}
+      </div>`;
+    }
+    document.getElementById("lineageTree").innerHTML = roots.length ? roots.map(renderNode).join("") : `<span class="muted">No sessions yet.</span>`;
+
+    // Interactions (skip DOM rebuild if unchanged; preserve in-progress reply drafts)
+    const il = document.getElementById("interactionsList");
+    const pendingSig = JSON.stringify(pending.map(it => [it.id, it.state, it.kind, it.prompt, it.tool_name || ""]));
+    if (il.dataset.sig !== pendingSig) {
+      const savedDrafts = {};
+      il.querySelectorAll('input[id^="reply-"]').forEach(inp => {
+        if (inp.value) savedDrafts[inp.id] = inp.value;
+      });
+      const activeEl = document.activeElement;
+      const activeId = activeEl && activeEl.id && activeEl.id.startsWith("reply-") ? activeEl.id : null;
+      const selStart = activeId ? activeEl.selectionStart : null;
+      const selEnd = activeId ? activeEl.selectionEnd : null;
+
+      il.innerHTML = pending.map(it => {
+        const isQ = it.kind === "question";
+        return `<div class="interaction-card">
+          <div style="display:flex;justify-content:space-between;gap:8px;margin-bottom:6px">
+            <strong>${isQ ? "Agent Question" : "Approval Request: " + esc(it.tool_name || "tool")}</strong>
+            <span class="mono muted">session ${esc(shortId(it.session_id))}</span>
+          </div>
+          <div style="margin-bottom:10px">${esc(it.prompt)}</div>
+          <div class="controls">
+            ${isQ ? `<input type="text" id="reply-${esc(it.id)}" placeholder="Enter response..." style="flex:1">
+                     <button class="primary sm" data-iact="reply" data-id="${esc(it.id)}">Send Reply</button>`
+                  : `<button class="good sm" data-iact="allow" data-id="${esc(it.id)}">Approve</button>
+                     <button class="danger sm" data-iact="deny" data-id="${esc(it.id)}">Deny</button>`}
+            <button class="sm" data-iact="dismiss" data-id="${esc(it.id)}">Dismiss</button>
+          </div>
+        </div>`;
+      }).join("") || `<span class="muted">No pending interactions.</span>`;
+      il.dataset.sig = pendingSig;
+
+      for (const [id, val] of Object.entries(savedDrafts)) {
+        const inp = document.getElementById(id);
+        if (inp) inp.value = val;
+      }
+      if (activeId) {
+        const inp = document.getElementById(activeId);
+        if (inp) {
+          inp.focus();
+          if (selStart !== null && selEnd !== null) inp.setSelectionRange(selStart, selEnd);
+        }
+      }
+    }
+
+    // Diff session select & preset dropdown
+    const diffSel = document.getElementById("diffSessionSelect");
+    const prevDiff = diffSel.value;
+    diffSel.innerHTML = sessions.map(s => `<option value="${esc(s.id)}">${esc(shortId(s.id))} — ${esc(s.agent_type)} (${esc(s.state)})</option>`).join("");
+    if (prevDiff && byId.has(prevDiff)) diffSel.value = prevDiff;
+
+    const launchPreset = document.getElementById("launchPreset");
+    const prevPreset = launchPreset.value;
+    launchPreset.innerHTML = `<option value="">(No preset)</option>` + presets.map(p => `<option value="${esc(p.name)}">${esc(p.name)} (${esc(p.agent_type)})</option>`).join("");
+    if (prevPreset) launchPreset.value = prevPreset;
+
+    // Accounts, Projects, Presets
+    document.getElementById("accountsBody").innerHTML = accounts.map(a => `<tr>
+      <td>${esc(a.label)}</td>
+      <td class="mono">${esc(a.provider)}</td>
+      <td><span class="state-pill state-${esc(a.state)}">${esc(a.state)}</span></td>
+      <td class="mono">${esc(a.active_session_count)}/${esc(a.concurrency_cap)}</td>
+      <td class="mono muted">${esc((a.tags || []).join(", "))}</td>
+    </tr>`).join("") || `<tr><td colspan="5" class="muted">No accounts registered.</td></tr>`;
+
+    document.getElementById("projectsBody").innerHTML = projects.map(p => `<tr>
+      <td>${esc(p.name)}</td>
+      <td class="mono">${esc(p.repo_path)}</td>
+      <td class="mono">${esc(p.workspace_policy)}</td>
+    </tr>`).join("") || `<tr><td colspan="3" class="muted">No projects registered.</td></tr>`;
+
+    document.getElementById("presetsBody").innerHTML = presets.map(p => {
+      const sbOn = p.sandbox && p.sandbox.enabled;
+      return `<tr>
+        <td><strong>${esc(p.name)}</strong><div class="muted" style="font-size:12px">${esc(p.description || "")}</div></td>
+        <td class="mono">${esc(p.agent_type)}</td>
+        <td class="mono">${esc(p.execution_mode || "default")}</td>
+        <td class="mono">${sbOn ? "enabled" : "off"}</td>
+        <td><button class="sm primary" data-run-preset="${esc(p.name)}">Run</button></td>
+      </tr>`;
+    }).join("") || `<tr><td colspan="5" class="muted">No presets saved.</td></tr>`;
+
+    renderEvents();
+  }
+
+  function renderEvents() {
+    const box = document.getElementById("eventsStream");
+    box.innerHTML = liveEvents.slice(-150).reverse().map(ev => `<div class="event-row">
+      <span class="muted">#${esc(ev.seq)}</span>
+      <span style="color:var(--accent)">${esc(ev.kind)}</span>
+      <span class="muted">${esc(shortId(ev.session_id || "daemon"))}</span>
+      <span class="muted">${esc(ev.triggered_by)}</span>
+      <span>${esc(JSON.stringify(ev.payload || {}))}</span>
+    </div>`).join("") || `<div class="muted" style="padding:8px">Waiting for events...</div>`;
+  }
+
+  async function loadDiff(sid) {
+    const sessionId = sid || document.getElementById("diffSessionSelect").value;
+    if (!sessionId) return;
+    document.getElementById("diffSessionSelect").value = sessionId;
+    const meta = document.getElementById("diffMeta");
+    const statusEl = document.getElementById("diffStatus");
+    const outEl = document.getElementById("diffOutput");
+    meta.textContent = "Loading diff for " + sessionId + "...";
+    try {
+      const d = await apiGet("/api/diff?session_id=" + encodeURIComponent(sessionId));
+      meta.textContent = `Workspace: ${d.workspace_path}  |  Branch: ${d.branch || "(none)"}` + (d.truncated ? "  [TRUNCATED AT 512 KB]" : "");
+      if (d.status && d.status.trim()) {
+        statusEl.classList.remove("hidden");
+        statusEl.textContent = d.status;
+      } else {
+        statusEl.classList.add("hidden");
+      }
+      const lines = (d.diff || "").split("\n");
+      if (!d.diff || !d.diff.trim()) {
+        outEl.textContent = "Working tree clean (no unstaged diff).";
+      } else {
+        outEl.innerHTML = lines.map(line => {
+          if (line.startsWith("+") && !line.startsWith("+++")) return `<div class="diff-add">${esc(line)}</div>`;
+          if (line.startsWith("-") && !line.startsWith("---")) return `<div class="diff-del">${esc(line)}</div>`;
+          if (line.startsWith("@@")) return `<div class="diff-hunk">${esc(line)}</div>`;
+          if (line.startsWith("diff ") || line.startsWith("index ") || line.startsWith("---") || line.startsWith("+++")) return `<div class="diff-meta">${esc(line)}</div>`;
+          return `<div>${esc(line)}</div>`;
+        }).join("");
+      }
+    } catch (e) {
+      meta.textContent = "Error: " + e.message;
+      outEl.textContent = "";
+      statusEl.classList.add("hidden");
+    }
+  }
+
+  let wsReconnectTimer = null;
+
+  function connectWs() {
+    if (wsReconnectTimer) {
+      clearTimeout(wsReconnectTimer);
+      wsReconnectTimer = null;
+    }
+    if (ws && (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING)) {
+      return;
+    }
+    const badge = document.getElementById("wsBadge");
+    const proto = window.location.protocol === "https:" ? "wss://" : "ws://";
+    const url = proto + window.location.host + "/ws";
+    badge.textContent = "WS: connecting";
+    badge.className = "badge warn";
+    ws = new WebSocket(url);
+    ws.onopen = () => {
+      if (token) {
+        ws.send(JSON.stringify({ v: 1, id: "ws-auth", cmd: "auth", params: { token } }));
+      } else {
+        ws.send(JSON.stringify({ v: 1, id: "ws-sub", cmd: "events.subscribe", params: {} }));
+      }
+    };
+    ws.onmessage = (msg) => {
+      try {
+        const data = JSON.parse(msg.data);
+        if (data.event) {
+          liveEvents.push(data.event);
+          if (liveEvents.length > 300) liveEvents.shift();
+          renderEvents();
+          if (data.event.kind !== "agent_output_received") {
+            scheduleRefreshOverview();
+          }
+        } else if (data.id === "ws-auth") {
+          if (data.ok) {
+            document.getElementById("authBox").classList.add("hidden");
+            badge.textContent = "WS: connected";
+            badge.className = "badge ok";
+            if (ws && ws.readyState === WebSocket.OPEN) {
+              ws.send(JSON.stringify({ v: 1, id: "ws-sub", cmd: "events.subscribe", params: {} }));
+            }
+          } else {
+            badge.textContent = "WS: auth required";
+            badge.className = "badge err";
+            document.getElementById("authBox").classList.remove("hidden");
+          }
+        } else if (data.id === "ws-sub" && data.ok) {
+          badge.textContent = "WS: connected";
+          badge.className = "badge ok";
+        } else if (data.ok === false && data.error?.code === "Unauthorized") {
+          badge.textContent = "WS: auth required";
+          badge.className = "badge err";
+          document.getElementById("authBox").classList.remove("hidden");
+        }
+      } catch (_) {}
+    };
+    ws.onclose = () => {
+      badge.textContent = "WS: disconnected";
+      badge.className = "badge err";
+      wsReconnectTimer = setTimeout(connectWs, 3000);
+    };
+  }
+
+  function switchTab(name) {
+    activeTab = name;
+    document.querySelectorAll("#tabBar button").forEach(b => b.classList.toggle("active", b.dataset.tab === name));
+    ["overview","interactions","diff","events","resources"].forEach(t => {
+      document.getElementById("tab-" + t).classList.toggle("hidden", t !== name);
+    });
+  }
+
+  document.getElementById("tabBar").addEventListener("click", e => {
+    const btn = e.target.closest("button[data-tab]");
+    if (btn) switchTab(btn.dataset.tab);
+  });
+
+  document.getElementById("refreshBtn").addEventListener("click", () => {
+    refreshHealth();
+    refreshOverview();
+  });
+
+  document.getElementById("tokenSaveBtn").addEventListener("click", () => {
+    token = document.getElementById("tokenInput").value.trim();
+    sessionStorage.setItem("ac_web_token", token);
+    refreshOverview();
+    if (ws && ws.readyState === WebSocket.OPEN) {
+      ws.send(JSON.stringify({ v: 1, id: "ws-auth", cmd: "auth", params: { token } }));
+    } else {
+      connectWs();
+    }
+  });
+
+  document.getElementById("launchBtn").addEventListener("click", async () => {
+    try {
+      const preset = document.getElementById("launchPreset").value;
+      const agent = document.getElementById("launchAgent").value;
+      const task = document.getElementById("launchTask").value.trim();
+      const dir = document.getElementById("launchDir").value.trim();
+      const params = { task_description: task };
+      if (preset) params.preset = preset;
+      else params.agent_type = agent;
+      if (dir) params.working_dir = dir;
+      await rpc("session.run", params);
+      document.getElementById("launchTask").value = "";
+      refreshOverview();
+    } catch (e) {
+      showError(e.message);
+    }
+  });
+
+  document.getElementById("sessionsBody").addEventListener("click", async e => {
+    const btn = e.target.closest("button[data-act]");
+    if (!btn) return;
+    const act = btn.dataset.act;
+    const id = btn.dataset.id;
+    try {
+      if (act === "diff") {
+        switchTab("diff");
+        await loadDiff(id);
+        return;
+      }
+      await rpc("session." + act, { session_id: id });
+      refreshOverview();
+    } catch (err) {
+      showError(err.message);
+    }
+  });
+
+  document.getElementById("interactionsList").addEventListener("click", async e => {
+    const btn = e.target.closest("button[data-iact]");
+    if (!btn) return;
+    const act = btn.dataset.iact;
+    const id = btn.dataset.id;
+    try {
+      if (act === "allow" || act === "deny") {
+        await rpc("interaction.reply", { interaction_id: id, decision: act, actor: "human:web" });
+      } else if (act === "reply") {
+        const input = document.getElementById("reply-" + id);
+        await rpc("interaction.reply", { interaction_id: id, response: input ? input.value : "", actor: "human:web" });
+      } else if (act === "dismiss") {
+        await rpc("interaction.dismiss", { interaction_id: id, actor: "human:web" });
+      }
+      refreshOverview();
+    } catch (err) {
+      showError(err.message);
+    }
+  });
+
+  document.getElementById("presetsBody").addEventListener("click", async e => {
+    const btn = e.target.closest("button[data-run-preset]");
+    if (!btn) return;
+    try {
+      await rpc("session.run", { preset: btn.dataset.runPreset });
+      switchTab("overview");
+      refreshOverview();
+    } catch (err) {
+      showError(err.message);
+    }
+  });
+
+  document.getElementById("loadDiffBtn").addEventListener("click", () => loadDiff());
+  document.getElementById("clearEventsBtn").addEventListener("click", () => {
+    liveEvents = [];
+    renderEvents();
+  });
+
+  refreshHealth();
+  refreshOverview();
+  connectWs();
+})();
+</script>
+</body>
+</html>

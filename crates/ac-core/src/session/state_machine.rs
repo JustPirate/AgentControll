@@ -56,6 +56,9 @@ pub fn is_valid_transition(from: &SessionState, to: &SessionState) -> bool {
         | (Paused, Stopping)
         | (RateLimited, Stopping)
         | (Starting, Stopping)
+        | (Crashed, Stopping)
+        | (Crashed, Stopped)
+        | (Restarting, Stopping)
         // Stopping → terminal
         | (Stopping, Stopped)
         | (Stopping, HandedOff)
@@ -77,27 +80,39 @@ pub fn is_valid_transition(from: &SessionState, to: &SessionState) -> bool {
     )
 }
 
-/// Attempt to transition `session` to `to`.
+/// Attempt to transition `session` to `to` using the current wall-clock time.
 /// Updates `session.state` and `session.updated_at` on success.
 pub fn apply(session: &mut AgentSession, to: SessionState) -> TransitionResult {
+    apply_at(session, to, chrono::Utc::now())
+}
+
+/// Attempt to transition `session` to `to` at an explicit `timestamp` (used for deterministic event replay).
+pub fn apply_at(
+    session: &mut AgentSession,
+    to: SessionState,
+    timestamp: chrono::DateTime<chrono::Utc>,
+) -> TransitionResult {
     let from = session.state.clone();
 
     if is_valid_transition(&from, &to) {
-        let now = chrono::Utc::now();
         session.state = to.clone();
-        session.updated_at = now;
+        session.updated_at = timestamp;
 
         // Update convenience timestamps
         if to == SessionState::Working && session.started_at.is_none() {
-            session.started_at = Some(now);
+            session.started_at = Some(timestamp);
         }
         if to == SessionState::Starting || to == SessionState::Restarting {
             session.stopped_at = None;
         }
         if to.is_terminal() {
-            session.stopped_at = Some(now);
+            session.stopped_at = Some(timestamp);
         }
-        if to == SessionState::Restarting
+        // Manual restart from Stopped resets crash-recovery restart_count;
+        // automatic or post-crash restarts increment it.
+        if from == SessionState::Stopped && to == SessionState::Starting {
+            session.restart_count = 0;
+        } else if to == SessionState::Restarting
             || (from == SessionState::Crashed && to == SessionState::Starting)
         {
             session.restart_count += 1;
@@ -277,6 +292,9 @@ mod tests {
             (Paused, Stopping),
             (RateLimited, Stopping),
             (Starting, Stopping),
+            (Crashed, Stopping),
+            (Crashed, Stopped),
+            (Restarting, Stopping),
             (Stopping, Stopped),
             (Stopping, HandedOff),
             (Working, Crashed),
@@ -330,6 +348,34 @@ mod tests {
         assert!(matches!(r, TransitionResult::Changed { .. }));
         assert_eq!(s.state, SessionState::Starting);
         assert_eq!(s.restart_count, prev_restarts + 1);
+        assert!(s.stopped_at.is_none());
+    }
+
+    #[test]
+    fn apply_at_preserves_timestamps_and_stopped_restart_resets_count() {
+        use chrono::TimeZone;
+        let t0 = chrono::Utc.with_ymd_and_hms(2026, 1, 1, 12, 0, 0).unwrap();
+        let t1 = chrono::Utc.with_ymd_and_hms(2026, 1, 1, 12, 5, 0).unwrap();
+        let t2 = chrono::Utc.with_ymd_and_hms(2026, 1, 1, 12, 10, 0).unwrap();
+
+        let mut s = session();
+        apply_at(&mut s, SessionState::Starting, t0);
+        apply_at(&mut s, SessionState::Working, t1);
+        assert_eq!(s.started_at, Some(t1));
+        assert_eq!(s.updated_at, t1);
+
+        apply_at(&mut s, SessionState::Crashed, t1);
+        apply_at(&mut s, SessionState::Starting, t1);
+        assert_eq!(s.restart_count, 1);
+
+        apply_at(&mut s, SessionState::Working, t1);
+        apply_at(&mut s, SessionState::Stopping, t1);
+        apply_at(&mut s, SessionState::Stopped, t2);
+        assert_eq!(s.stopped_at, Some(t2));
+
+        // Explicit restart from Stopped resets crash-recovery restart_count to 0.
+        apply_at(&mut s, SessionState::Starting, t2);
+        assert_eq!(s.restart_count, 0);
         assert!(s.stopped_at.is_none());
     }
 }

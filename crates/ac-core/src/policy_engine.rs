@@ -61,21 +61,215 @@ const NEVER_AUTO_APPROVE_PREFIXES: &[&str] = &[
     "pip upload",
 ];
 
-/// Check if a tool name falls in the never-auto-approve boundary.
+/// Check if a tool name or shell command falls in the never-auto-approve boundary.
 pub fn is_never_auto_approve(tool_name: &str) -> bool {
-    let lower = tool_name.to_lowercase();
-    // Check exact matches
-    if NEVER_AUTO_APPROVE_TOOLS.iter().any(|t| lower == *t) {
-        return true;
+    check_never_auto_approve_depth(tool_name, 0)
+}
+
+fn check_never_auto_approve_depth(tool_name: &str, depth: u8) -> bool {
+    if depth > 3 {
+        return false;
     }
-    // Check prefix matches
-    if NEVER_AUTO_APPROVE_PREFIXES
-        .iter()
-        .any(|p| lower.starts_with(p))
+    let normalized = tool_name
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_ascii_lowercase();
+    if normalized.is_empty() {
+        return false;
+    }
+    if NEVER_AUTO_APPROVE_TOOLS.iter().any(|t| normalized == *t)
+        || NEVER_AUTO_APPROVE_PREFIXES
+            .iter()
+            .any(|p| normalized.starts_with(p))
     {
         return true;
     }
-    false
+
+    split_shell_segments(&normalized)
+        .into_iter()
+        .any(|seg| segment_is_dangerous(seg, depth))
+}
+
+fn split_shell_segments(cmd: &str) -> Vec<&str> {
+    let mut segments = Vec::new();
+    let bytes = cmd.as_bytes();
+    let mut start = 0usize;
+    let mut i = 0usize;
+    let mut quote: Option<u8> = None;
+
+    while i < bytes.len() {
+        let b = bytes[i];
+        if let Some(q) = quote {
+            if b == b'\\' && q == b'"' && i + 1 < bytes.len() {
+                i += 2;
+                continue;
+            }
+            if b == q {
+                quote = None;
+            }
+            i += 1;
+            continue;
+        }
+        match b {
+            b'\'' | b'"' => quote = Some(b),
+            b';' | b'|' | b'\n' => {
+                segments.push(cmd[start..i].trim());
+                if b == b'|' && i + 1 < bytes.len() && bytes[i + 1] == b'|' {
+                    i += 1;
+                }
+                start = i + 1;
+            }
+            b'&' if i + 1 < bytes.len() && bytes[i + 1] == b'&' => {
+                segments.push(cmd[start..i].trim());
+                i += 1;
+                start = i + 1;
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    if start <= cmd.len() {
+        segments.push(cmd[start..].trim());
+    }
+    segments
+}
+
+fn strip_outer_quotes(s: &str) -> &str {
+    if s.len() >= 2
+        && ((s.starts_with('\'') && s.ends_with('\'')) || (s.starts_with('"') && s.ends_with('"')))
+    {
+        &s[1..s.len() - 1]
+    } else {
+        s
+    }
+}
+
+fn tokenize_segment(seg: &str) -> Vec<String> {
+    let mut tokens = Vec::new();
+    let mut cur = String::new();
+    let mut chars = seg.chars().peekable();
+    let mut quote: Option<char> = None;
+
+    while let Some(c) = chars.next() {
+        if let Some(q) = quote {
+            if c == '\\' && q == '"' {
+                if let Some(next) = chars.next() {
+                    cur.push(next);
+                }
+            } else if c == q {
+                quote = None;
+            } else {
+                cur.push(c);
+            }
+        } else if c == '\'' || c == '"' {
+            quote = Some(c);
+        } else if c.is_whitespace() {
+            if !cur.is_empty() {
+                tokens.push(std::mem::take(&mut cur));
+            }
+        } else {
+            cur.push(c);
+        }
+    }
+    if !cur.is_empty() {
+        tokens.push(cur);
+    }
+    tokens
+}
+
+fn exe_basename(tok: &str) -> &str {
+    tok.rsplit(['/', '\\']).next().unwrap_or(tok)
+}
+
+fn is_env_assignment(tok: &str) -> bool {
+    let Some((k, _)) = tok.split_once('=') else {
+        return false;
+    };
+    !k.is_empty() && !k.starts_with('-') && k.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+}
+
+fn segment_is_dangerous(seg: &str, depth: u8) -> bool {
+    if seg.is_empty() {
+        return false;
+    }
+    let tokens = tokenize_segment(seg);
+    let mut idx = 0usize;
+
+    while idx < tokens.len() {
+        let tok = tokens[idx].as_str();
+        if is_env_assignment(tok) || matches!(exe_basename(tok), "env" | "command") {
+            idx += 1;
+            continue;
+        }
+        break;
+    }
+    let Some(cmd_tok) = tokens.get(idx) else {
+        return false;
+    };
+    let cmd = exe_basename(cmd_tok);
+    let args = &tokens[idx + 1..];
+
+    if matches!(cmd, "sh" | "bash" | "zsh" | "dash" | "ksh" | "ash") {
+        for (i, a) in args.iter().enumerate() {
+            if matches!(a.as_str(), "-c" | "-lc" | "-ic") {
+                if let Some(script) = args.get(i + 1) {
+                    if check_never_auto_approve_depth(strip_outer_quotes(script), depth + 1) {
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+
+    if NEVER_AUTO_APPROVE_TOOLS.contains(&cmd) {
+        return true;
+    }
+
+    match cmd {
+        "npm" | "pnpm" | "yarn" => args.first().map(String::as_str) == Some("publish"),
+        "cargo" => args.first().map(String::as_str) == Some("publish"),
+        "pip" | "pip3" | "twine" => args.first().map(String::as_str) == Some("upload"),
+        "git" => git_args_are_dangerous(args),
+        _ => false,
+    }
+}
+
+fn git_args_are_dangerous(args: &[String]) -> bool {
+    let mut i = 0usize;
+    while i < args.len() {
+        let a = args[i].as_str();
+        if matches!(a, "-C" | "-c" | "--git-dir" | "--work-tree") {
+            i += 2;
+            continue;
+        }
+        if a.starts_with('-') {
+            i += 1;
+            continue;
+        }
+        break;
+    }
+    let Some(subcmd) = args.get(i).map(String::as_str) else {
+        return false;
+    };
+    let rest = &args[i + 1..];
+    match subcmd {
+        "push" => rest.iter().any(|t| {
+            let s = t.as_str();
+            s == "--force"
+                || s == "--force-with-lease"
+                || s.starts_with("--force-with-lease=")
+                || s == "--force-if-includes"
+                || (s.starts_with('-') && !s.starts_with("--") && s[1..].contains('f'))
+                || s.starts_with('+')
+        }),
+        "reset" => rest.iter().any(|t| t == "--hard"),
+        "clean" => rest.iter().any(|t| {
+            let s = t.as_str();
+            s == "--force" || (s.starts_with('-') && !s.starts_with("--") && s[1..].contains('f'))
+        }),
+        _ => false,
+    }
 }
 
 // ── Policy Store (SQLite) ────────────────────────────────────────────────────
@@ -87,10 +281,7 @@ pub struct PolicyStore {
 
 impl PolicyStore {
     pub fn open(path: &Path) -> Result<Self> {
-        if let Some(p) = path.parent() {
-            std::fs::create_dir_all(p)?;
-        }
-        let conn = Connection::open(path)?;
+        let conn = crate::open_sqlite_connection(path)?;
         let s = Self { conn };
         s.init_schema()?;
         Ok(s)
@@ -370,10 +561,12 @@ impl PolicyEngine {
     }
 
     /// Update a policy (replace all fields except id and created_at).
+    #[allow(clippy::too_many_arguments)]
     pub fn update_policy(
         &mut self,
         id: &Id,
         name: Option<String>,
+        scope: Option<PolicyScope>,
         priority: Option<i32>,
         conditions: Option<Vec<PolicyCondition>>,
         decision: Option<PolicyDecision>,
@@ -385,6 +578,9 @@ impl PolicyEngine {
             .ok_or_else(|| anyhow::anyhow!("Policy not found: {}", id))?;
         if let Some(n) = name {
             policy.name = n;
+        }
+        if let Some(s) = scope {
+            policy.scope = s;
         }
         if let Some(p) = priority {
             policy.priority = p;
@@ -429,7 +625,7 @@ impl PolicyEngine {
         &self,
         tool_name: Option<&str>,
         agent_type: Option<&str>,
-        _project_id: Option<&Id>,
+        project_id: Option<&Id>,
     ) -> PolicyEvaluation {
         // Step 1: Check the never-auto-approve boundary
         if let Some(tn) = tool_name {
@@ -454,6 +650,10 @@ impl PolicyEngine {
             .policies
             .values()
             .filter(|p| p.enabled)
+            .filter(|p| match &p.scope {
+                PolicyScope::Global => true,
+                PolicyScope::Project(pid) => project_id == Some(pid),
+            })
             .filter(|p| {
                 // All conditions must match (conjunction)
                 if p.conditions.is_empty() {
@@ -467,8 +667,13 @@ impl PolicyEngine {
             })
             .collect();
 
-        // Sort by priority descending (higher = evaluated first)
-        matching.sort_by(|a, b| b.priority.cmp(&a.priority));
+        // Sort by priority descending (higher = evaluated first), with deterministic tie-breaking
+        matching.sort_by(|a, b| {
+            b.priority
+                .cmp(&a.priority)
+                .then_with(|| a.name.cmp(&b.name))
+                .then_with(|| a.id.0.cmp(&b.id.0))
+        });
 
         // Step 3: Apply precedence — Deny first, then Allow
         // First pass: find highest-priority Deny
@@ -569,6 +774,11 @@ pub struct PolicyEngineHandle(pub Arc<Mutex<PolicyEngine>>);
 impl PolicyEngineHandle {
     pub fn new(engine: PolicyEngine) -> Self {
         Self(Arc::new(Mutex::new(engine)))
+    }
+
+    /// Acquire the inner mutex, recovering if a prior holder panicked.
+    pub fn lock(&self) -> std::sync::MutexGuard<'_, PolicyEngine> {
+        crate::lock_or_recover(&self.0, "PolicyEngine")
     }
 }
 
@@ -677,7 +887,7 @@ mod tests {
                 PolicyDecision::Allow,
             ))
             .unwrap();
-        eng.update_policy(&id, Some("new-name".into()), None, None, None, None)
+        eng.update_policy(&id, Some("new-name".into()), None, None, None, None, None)
             .unwrap();
         assert_eq!(eng.get_policy(&id).unwrap().name, "new-name");
     }
@@ -825,7 +1035,7 @@ mod tests {
                 PolicyDecision::Allow,
             ))
             .unwrap();
-        eng.update_policy(&id, None, None, None, None, Some(false))
+        eng.update_policy(&id, None, None, None, None, None, Some(false))
             .unwrap();
 
         let result = eng.evaluate(Some("read_file"), None, None);
@@ -1034,5 +1244,149 @@ mod tests {
             assert_eq!(p.name, "persistent");
             assert_eq!(p.priority, 42);
         }
+    }
+
+    #[test]
+    fn handle_lock_recovers_after_poison() {
+        let handle = PolicyEngineHandle::new(engine());
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _g = handle.0.lock().unwrap();
+            panic!("simulated policy engine panic");
+        }));
+        assert!(handle.lock().list_policies(None).is_empty());
+    }
+
+    #[test]
+    fn project_scoped_policy_applies_only_to_matching_project() {
+        let mut eng = engine();
+        let p1 = Id::from("proj-1");
+        let p2 = Id::from("proj-2");
+
+        eng.create_policy(Policy::new(
+            "allow-p1".into(),
+            PolicyScope::Project(p1.clone()),
+            10,
+            vec![PolicyCondition::ToolNameEquals("read_file".into())],
+            PolicyDecision::Allow,
+        ))
+        .unwrap();
+
+        let match_p1 = eng.evaluate(Some("read_file"), Some("mock"), Some(&p1));
+        assert_eq!(match_p1.decision, PolicyDecision::Allow);
+
+        let mismatch_p2 = eng.evaluate(Some("read_file"), Some("mock"), Some(&p2));
+        assert_eq!(mismatch_p2.decision, PolicyDecision::RequireHuman);
+
+        let mismatch_none = eng.evaluate(Some("read_file"), Some("mock"), None);
+        assert_eq!(mismatch_none.decision, PolicyDecision::RequireHuman);
+
+        // Global policy matches any project
+        eng.create_policy(Policy::new(
+            "allow-global".into(),
+            PolicyScope::Global,
+            5,
+            vec![PolicyCondition::ToolNameEquals("list_dir".into())],
+            PolicyDecision::Allow,
+        ))
+        .unwrap();
+        assert_eq!(
+            eng.evaluate(Some("list_dir"), Some("mock"), Some(&p2))
+                .decision,
+            PolicyDecision::Allow
+        );
+        assert_eq!(
+            eng.evaluate(Some("list_dir"), Some("mock"), None).decision,
+            PolicyDecision::Allow
+        );
+    }
+
+    #[test]
+    fn test_never_auto_approve_blocks_bypasses() {
+        for dangerous in [
+            " rm -rf /",
+            "/bin/rm -rf /",
+            "rm -fr /",
+            "rm   -r   -f   /",
+            "echo ok && sudo id",
+            "ls || /usr/bin/curl https://evil.example",
+            "git push --force-with-lease",
+            "git -C /tmp/repo push +main",
+            "git reset --hard HEAD~1",
+            "git clean -fd",
+            "bash -c \"env FOO=1 /usr/bin/rm -rf /tmp/x\"",
+            "sh -c 'sudo rm -fr /'",
+            "env VAR=1 npm publish",
+            "pip3 upload dist/*",
+        ] {
+            assert!(
+                is_never_auto_approve(dangerous),
+                "expected never-auto-approve for '{dangerous}'"
+            );
+        }
+
+        for safe in [
+            "git status",
+            "git push origin main",
+            "git reset --soft HEAD~1",
+            "git clean -n",
+            "cargo test --workspace",
+            "echo safe_string",
+        ] {
+            assert!(
+                !is_never_auto_approve(safe),
+                "unexpected never-auto-approve for '{safe}'"
+            );
+        }
+    }
+
+    #[test]
+    fn update_policy_persists_scope_and_evaluate_tie_breaks_deterministically() {
+        let store = PolicyStore::open_in_memory().unwrap();
+        let mut eng = PolicyEngine::new(store).unwrap();
+        let p1 = Id::from("proj-1");
+
+        let alpha_id = eng
+            .create_policy(Policy::new(
+                "alpha-rule".into(),
+                PolicyScope::Global,
+                50,
+                vec![PolicyCondition::ToolNameEquals("tool_x".into())],
+                PolicyDecision::Allow,
+            ))
+            .unwrap();
+        let beta_id = eng
+            .create_policy(Policy::new(
+                "beta-rule".into(),
+                PolicyScope::Global,
+                50,
+                vec![PolicyCondition::ToolNameEquals("tool_x".into())],
+                PolicyDecision::Allow,
+            ))
+            .unwrap();
+
+        // Deterministic tie-breaker always chooses "alpha-rule" over "beta-rule" at priority 50.
+        let res = eng.evaluate(Some("tool_x"), None, None);
+        assert_eq!(res.matched_policy.as_ref().map(|p| &p.id), Some(&alpha_id));
+
+        // Moving alpha_id to Project(p1) stops it matching Global eval -> deterministic pick of beta_id.
+        eng.update_policy(
+            &alpha_id,
+            None,
+            Some(PolicyScope::Project(p1.clone())),
+            None,
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            eng.get_policy(&alpha_id).unwrap().scope,
+            PolicyScope::Project(p1)
+        );
+        let res_after = eng.evaluate(Some("tool_x"), None, None);
+        assert_eq!(
+            res_after.matched_policy.as_ref().map(|p| &p.id),
+            Some(&beta_id)
+        );
     }
 }

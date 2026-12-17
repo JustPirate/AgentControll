@@ -8,14 +8,14 @@ This guide covers installing, updating, and removing AgentControll on supported 
 
 | Operating System | Architecture | Support Status | Notes |
 |:---|:---|:---|:---|
-| **Linux** | `x86_64` (AMD64) | Tier 1 (Verified) | Prebuilt binary (glibc 2.31+, systemd/user session) |
-| **Linux** | `aarch64` (ARM64) | Source Build | Compile via `cargo build --release` |
-| **macOS** | `x86_64` (Intel) | Supported | Prebuilt binary (macOS 12+) |
-| **macOS** | `aarch64` (Apple Silicon) | Supported | Prebuilt binary (macOS 12+, M1/M2/M3/M4) |
-| **Windows** | `x86_64` | Via WSL2 | Run inside Ubuntu/Debian on WSL2 |
+| **Linux** | `x86_64` (AMD64) | Tier 1 (Verified) | Prebuilt `.tar.gz`, `.deb`, `.rpm`, `PKGBUILD`, npm, `install.sh` |
+| **Linux** | `aarch64` (ARM64) | Source / `PKGBUILD` | Compile via `cargo build --release` |
+| **macOS** | `x86_64` (Intel) | Supported | Prebuilt `.tar.gz`, Homebrew, npm, `install.sh` (macOS 12+) |
+| **macOS** | `aarch64` (Apple Silicon) | Supported | Prebuilt `.tar.gz`, Homebrew, npm, `install.sh` (M1–M4) |
+| **Windows** | `x86_64` (AMD64) | Supported (Native + WSL2) | Native `install.ps1`, `.msi`, `.zip`, npm (`x86_64-pc-windows-msvc`), or WSL2 |
 
 > [!NOTE]
-> **Windows Note:** AgentControll relies on POSIX Unix domain sockets (`0600` permissions) and native terminal signals (`SIGWINCH`, `SIGSTOP`, `SIGCONT`). Windows users can run AgentControll inside **WSL2** (`wsl --install`).
+> **Windows Note:** Native Windows (`x86_64-pc-windows-msvc`) uses Windows Named Pipes (`\\.\pipe\agentcontroll`) and ConPTY (`portable-pty`). Linux-only kernel sandboxing (`bubblewrap` / Landlock) is skipped unless `strict = true`. WSL2 (`wsl --install`) is also supported for Linux workflows.
 
 ---
 
@@ -34,7 +34,7 @@ npm install -g agentcontroll
 agentcontroll
 ```
 
-The runner automatically detects your operating system and architecture, downloads the verified prebuilt release binary, caches it in `~/.cache/agentcontrol/bin/`, and invokes the terminal UI with transparent stdio and signal forwarding.
+The runner automatically detects your operating system and architecture, downloads the SHA256-verified prebuilt release binary, caches it in `~/.cache/agentcontrol/bin/` (or `%LOCALAPPDATA%\agentcontrol\bin\` on Windows), and invokes the terminal UI with transparent stdio and signal forwarding.
 
 ---
 
@@ -55,20 +55,36 @@ You can customize the installation using environment variables:
 curl -fsSL https://raw.githubusercontent.com/vijaygovindBiju/AgentControll/main/install.sh | BIN_DIR=/usr/local/bin sh
 
 # Install a specific release version
-curl -fsSL https://raw.githubusercontent.com/vijaygovindBiju/AgentControll/main/install.sh | AGENTCONTROL_VERSION=1.0.0 sh
+curl -fsSL https://raw.githubusercontent.com/vijaygovindBiju/AgentControll/main/install.sh | AGENTCONTROL_VERSION=1.1.0 sh
 ```
 
 ---
 
-## Method 3: Prebuilt Release Tarballs
+## Method 2b: Native Windows PowerShell Installer & MSI
 
-Download precompiled release archives and checksums from the [GitHub Releases](https://github.com/vijaygovindBiju/AgentControll/releases) page:
+Install prebuilt Windows x64 binaries directly to `%LOCALAPPDATA%\agentcontrol\bin` with mandatory `SHA256SUMS` verification and automatic User `PATH` configuration:
+
+```powershell
+irm https://raw.githubusercontent.com/vijaygovindBiju/AgentControll/main/install.ps1 | iex
+```
+
+Customize with `-Version`, `-BinDir`, or `-NoModifyPath` (or environment variables `AGENTCONTROL_VERSION`, `BIN_DIR`, `NO_MODIFY_PATH`).
+
+Alternatively, download the Windows Installer (`.msi`) from [GitHub Releases](https://github.com/vijaygovindBiju/AgentControll/releases):
+- `agentcontroll-v1.1.0-x86_64-pc-windows-msvc.msi` (installs to `Program Files\AgentControll` and adds to System `PATH`)
+- `agentcontroll-v1.1.0-x86_64-pc-windows-msvc.zip` (portable `.exe` archive)
+
+---
+
+## Method 3: Prebuilt Release Archives & OS Packages
+
+Download precompiled release archives, distro packages, and checksums from the [GitHub Releases](https://github.com/vijaygovindBiju/AgentControll/releases) page:
 
 1. Download the archive for your architecture:
    ```bash
    # Example: Linux x86_64
-   curl -LO https://github.com/vijaygovindBiju/AgentControll/releases/download/v1.0.0/agentcontroll-v1.0.0-x86_64-unknown-linux-gnu.tar.gz
-   curl -LO https://github.com/vijaygovindBiju/AgentControll/releases/download/v1.0.0/SHA256SUMS
+   curl -LO https://github.com/vijaygovindBiju/AgentControll/releases/download/v1.1.0/agentcontroll-v1.1.0-x86_64-unknown-linux-gnu.tar.gz
+   curl -LO https://github.com/vijaygovindBiju/AgentControll/releases/download/v1.1.0/SHA256SUMS
    ```
 
 2. Verify integrity:
@@ -78,7 +94,7 @@ Download precompiled release archives and checksums from the [GitHub Releases](h
 
 3. Extract binaries:
    ```bash
-   tar -xzf agentcontroll-v1.0.0-x86_64-unknown-linux-gnu.tar.gz -C ~/.local/bin/
+   tar -xzf agentcontroll-v1.1.0-x86_64-unknown-linux-gnu.tar.gz -C ~/.local/bin/
    ```
 
 4. Verify installation:
@@ -86,13 +102,30 @@ Download precompiled release archives and checksums from the [GitHub Releases](h
    agentcontroll --version
    ```
 
+### Linux Packages (`.deb`, `.rpm`, Arch `PKGBUILD`) & Homebrew
+
+- **Debian / Ubuntu (`.deb`):**
+  ```bash
+  curl -LO https://github.com/vijaygovindBiju/AgentControll/releases/download/v1.1.0/agentcontroll_1.1.0_amd64.deb
+  sudo dpkg -i agentcontroll_1.1.0_amd64.deb
+  ```
+- **Fedora / RHEL / openSUSE (`.rpm`):**
+  ```bash
+  curl -LO https://github.com/vijaygovindBiju/AgentControll/releases/download/v1.1.0/agentcontroll-1.1.0-1.x86_64.rpm
+  sudo rpm -Uvh agentcontroll-1.1.0-1.x86_64.rpm
+  ```
+- **Arch Linux (`PKGBUILD`):**
+  See `packaging/arch/PKGBUILD` (`makepkg -si`).
+- **macOS / Linuxbrew (`Homebrew`):**
+  See `packaging/homebrew/agentcontroll.rb` (`brew install --build-from-source packaging/homebrew/agentcontroll.rb`).
+
 ---
 
 ## Method 4: Building from Source
 
 ### Prerequisites
 
-- **Rust toolchain:** 1.75.0 or later (`curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh`)
+- **Rust toolchain:** 1.80.0 or later (`curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh`)
 - **C compiler & utilities:** `build-essential` (Ubuntu/Debian), `base-devel` (Arch), or Xcode command-line tools (macOS)
 - **Git**
 
@@ -192,17 +225,14 @@ source ~/.bashrc  # or source ~/.zshrc
 Verify that `~/.local/bin` is in your `PATH` (`echo $PATH`). Restart your terminal after updating your profile.
 
 ### `Permission denied` on daemon socket
-AgentControll stores its runtime socket at `~/.config/agentcontrol/agentcontrold.sock` with POSIX permissions `0600` (accessible only by your user). If permissions were altered or created by another user (e.g. via `sudo`), remove the stale socket:
+On Unix, AgentControll creates its runtime socket at `$XDG_RUNTIME_DIR/agentcontrol.sock` (falling back to `/tmp/agentcontrol.sock`) with POSIX permissions `0600` (accessible only by your user). If permissions were altered or created by another user (e.g. via `sudo`), remove the stale socket:
 ```bash
-rm -f ~/.config/agentcontrol/agentcontrold.sock
+rm -f "${XDG_RUNTIME_DIR:-/tmp}/agentcontrol.sock"
 ```
+On Windows, the default IPC endpoint is the Named Pipe `\\.\pipe\agentcontroll`.
 
 ### Windows Subsystem for Linux (WSL2)
-Ensure you are running inside a WSL2 Linux terminal rather than native Windows Command Prompt or PowerShell:
-```powershell
-wsl -d Ubuntu
-```
-Inside WSL2, execute `npx agentcontroll`.
+Native Windows (`x86_64-pc-windows-msvc`) works directly in PowerShell or Windows Terminal. If you prefer running inside WSL2 for Linux sandboxing (`bubblewrap` / Landlock), launch your WSL2 distribution (`wsl -d Ubuntu`) and run `npx agentcontroll` or `install.sh`.
 
 ### `ld terminated with signal 7 [Bus error]` or `No space left on device` during build/test
 This issue occurs when:
