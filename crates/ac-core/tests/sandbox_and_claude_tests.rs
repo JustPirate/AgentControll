@@ -289,7 +289,13 @@ printf '{"type":"output","text":"CODE_TOK=%s"}\n' "${CLAUDE_CODE_OAUTH_TOKEN:-UN
         prep1.claude_config_dir.display()
     );
     assert!(out1.contains("ACCT=acct_claude_1"));
+    #[cfg(unix)]
     assert!(out1.contains("DBUS=disabled:"));
+    #[cfg(windows)]
+    assert_eq!(
+        prep1.envs.get("USERPROFILE").map(String::as_str),
+        Some(prep1.profile_dir.to_string_lossy().as_ref())
+    );
     assert!(out1.contains("KEY=sk-ant-acct1-real"));
     assert!(out1.contains("AUTH_TOK=UNSET"));
     assert!(out1.contains("CODE_TOK=UNSET"));
