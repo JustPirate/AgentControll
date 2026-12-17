@@ -233,11 +233,14 @@ jobs:
           rm -f *.sha256
 
       - name: GPG Sign SHA256SUMS (conditional)
-        if: ${{ secrets.GPG_PRIVATE_KEY != '' }}
         env:
           GPG_PRIVATE_KEY: ${{ secrets.GPG_PRIVATE_KEY }}
           GPG_PASSPHRASE: ${{ secrets.GPG_PASSPHRASE }}
         run: |
+          if [ -z "${GPG_PRIVATE_KEY:-}" ]; then
+            echo "GPG_PRIVATE_KEY not configured; skipping GPG signature."
+            exit 0
+          fi
           printf '%s' "$GPG_PRIVATE_KEY" | gpg --batch --import
           if [ -n "${GPG_PASSPHRASE:-}" ]; then
             printf '%s' "$GPG_PASSPHRASE" | gpg --batch --yes --pinentry-mode loopback --passphrase-fd 0 --armor --detach-sign --output dist/SHA256SUMS.asc dist/SHA256SUMS
@@ -245,12 +248,23 @@ jobs:
             gpg --batch --yes --armor --detach-sign --output dist/SHA256SUMS.asc dist/SHA256SUMS
           fi
 
+      - name: Check Signing Keys
+        id: signing_keys
+        env:
+          COSIGN_PRIVATE_KEY: ${{ secrets.COSIGN_PRIVATE_KEY }}
+        run: |
+          if [ -n "${COSIGN_PRIVATE_KEY:-}" ]; then
+            echo "cosign=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "cosign=false" >> "$GITHUB_OUTPUT"
+          fi
+
       - name: Install Cosign (conditional)
-        if: ${{ secrets.COSIGN_PRIVATE_KEY != '' }}
+        if: steps.signing_keys.outputs.cosign == 'true'
         uses: sigstore/cosign-installer@v3
 
       - name: Cosign Sign SHA256SUMS (conditional)
-        if: ${{ secrets.COSIGN_PRIVATE_KEY != '' }}
+        if: steps.signing_keys.outputs.cosign == 'true'
         env:
           COSIGN_PRIVATE_KEY: ${{ secrets.COSIGN_PRIVATE_KEY }}
           COSIGN_PASSWORD: ${{ secrets.COSIGN_PASSWORD }}
