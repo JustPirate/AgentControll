@@ -17,7 +17,6 @@ use ac_core::{
     account_manager::{AccountManager, AccountManagerHandle, AccountStore},
     adapter::{
         claude::{ClaudeAdapter, ClaudeConfig, ClaudeMode},
-        pty::{GenericPtyAdapter, PtyConfig},
         AdapterFactory, CompositeAdapterFactory,
     },
     agy_launch::AgyLaunchOptions,
@@ -149,6 +148,70 @@ async fn collect_output(rx: &mut mpsc::Receiver<AdapterEvent>) -> (String, Optio
     }
 }
 
+fn clean_output_for_match(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let bytes = raw.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == 0x1B {
+            i += 1;
+            if i < bytes.len() && bytes[i] == b'[' {
+                i += 1;
+                while i < bytes.len() && !(0x40..=0x7E).contains(&bytes[i]) {
+                    i += 1;
+                }
+                if i < bytes.len() {
+                    i += 1;
+                }
+            } else if i < bytes.len() && bytes[i] == b']' {
+                i += 1;
+                while i < bytes.len() {
+                    if bytes[i] == 0x07 {
+                        i += 1;
+                        break;
+                    }
+                    if bytes[i] == 0x1B && i + 1 < bytes.len() && bytes[i + 1] == b'\\' {
+                        i += 2;
+                        break;
+                    }
+                    i += 1;
+                }
+            }
+            continue;
+        }
+        let ch = raw[i..].chars().next().unwrap();
+        i += ch.len_utf8();
+        if ch != '\r' && ch != '\n' {
+            out.push(if ch == '\\' { '/' } else { ch });
+        }
+    }
+    out
+}
+
+fn contains_path(haystack: &str, expected: &Path) -> bool {
+    let clean = clean_output_for_match(haystack);
+    let forward = expected.to_string_lossy().replace('\\', "/");
+    if clean.contains(&forward) {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        let clean_lower = clean.to_ascii_lowercase();
+        let fwd_lower = forward.to_ascii_lowercase();
+        if clean_lower.contains(&fwd_lower) {
+            return true;
+        }
+        let b = fwd_lower.as_bytes();
+        if b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b':' {
+            let msys = format!("/{}{}", b[0] as char, &fwd_lower[2..]);
+            if clean_lower.contains(&msys) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 #[tokio::test]
 async fn claude_profile_isolation_and_ambient_stripping() {
     let mut iso = IsolatedEnv::new();
@@ -209,8 +272,16 @@ printf '{"type":"output","text":"CODE_TOK=%s"}\n' "${CLAUDE_CODE_OAUTH_TOKEN:-UN
     let _h1 = ClaudeAdapter::spawn(&ctx1, cfg.clone(), tx1).unwrap();
     let (out1, code1) = collect_output(&mut rx1).await;
     assert_eq!(code1, Some(0), "output: {out1}");
-    assert!(out1.contains(&format!("HOME={}", prep1.profile_dir.display())));
-    assert!(out1.contains(&format!("CLAUDE_CFG={}", prep1.claude_config_dir.display())));
+    assert!(
+        contains_path(&out1, &prep1.profile_dir),
+        "expected profile_dir {} in output: {out1}",
+        prep1.profile_dir.display()
+    );
+    assert!(
+        contains_path(&out1, &prep1.claude_config_dir),
+        "expected claude_config_dir {} in output: {out1}",
+        prep1.claude_config_dir.display()
+    );
     assert!(out1.contains("ACCT=acct_claude_1"));
     assert!(out1.contains("DBUS=disabled:"));
     assert!(out1.contains("KEY=sk-ant-acct1-real"));
@@ -219,27 +290,39 @@ printf '{"type":"output","text":"CODE_TOK=%s"}\n' "${CLAUDE_CODE_OAUTH_TOKEN:-UN
 
     // PTY mode spawn for account 2 (oauth_profile: ambient key MUST be stripped!)
     let pty_script = r#"
-echo "HOME2=$HOME"
-echo "CLAUDE_CFG2=$CLAUDE_CONFIG_DIR"
-echo "KEY2=${ANTHROPIC_API_KEY:-UNSET}"
-echo "AUTH_TOK2=${ANTHROPIC_AUTH_TOKEN:-UNSET}"
+echo "HOME2=[$HOME]"
+echo "CLAUDE_CFG2=[$CLAUDE_CONFIG_DIR]"
+echo "KEY2=[${ANTHROPIC_API_KEY:-UNSET}]"
+echo "AUTH_TOK2=[${ANTHROPIC_AUTH_TOKEN:-UNSET}]"
 "#;
     let pty_cfg =
         ClaudeConfig::custom("sh", vec!["-c".into(), pty_script.into()]).with_mode(ClaudeMode::Pty);
-    let ctx2 = SessionContext::new(Id::new(), "test".into(), "claude-code".into())
+    let mut ctx2 = SessionContext::new(Id::new(), "test".into(), "claude-code".into())
         .with_workspace(ws.to_string_lossy().as_ref())
         .with_account(aid2.clone(), &cref2);
+    ctx2.agent_config = Some(serde_json::json!({ "initial_rows": 24, "initial_cols": 240 }));
     let (tx2, mut rx2) = mpsc::channel(64);
     let _h2 = ClaudeAdapter::spawn(&ctx2, pty_cfg, tx2).unwrap();
     let (out2, code2) = collect_output(&mut rx2).await;
     assert_eq!(code2, Some(0), "output: {out2}");
     let prof2 = iso.ac_config().join("profiles").join(&aid2.0);
-    assert!(out2.contains(&format!("HOME2={}", prof2.display())));
-    assert!(out2.contains(&format!("CLAUDE_CFG2={}", prof2.join(".claude").display())));
-    assert!(out2.contains("KEY2=UNSET"), "ambient key leaked: {out2}");
+    let clean_out2 = clean_output_for_match(&out2);
     assert!(
-        out2.contains("AUTH_TOK2=UNSET"),
-        "ambient auth leaked: {out2}"
+        contains_path(&clean_out2, &prof2),
+        "expected prof2 {} in pty output: {clean_out2}",
+        prof2.display()
+    );
+    assert!(
+        contains_path(&clean_out2, &prof2.join(".claude")),
+        "expected prof2/.claude in pty output: {clean_out2}"
+    );
+    assert!(
+        clean_out2.contains("KEY2=[UNSET]"),
+        "ambient key leaked: {clean_out2}"
+    );
+    assert!(
+        clean_out2.contains("AUTH_TOK2=[UNSET]"),
+        "ambient auth leaked: {clean_out2}"
     );
 }
 
@@ -439,8 +522,10 @@ async fn doctor_checks_claude_accounts_and_sandbox_capabilities() {
     assert!(!rendered.contains("sk-ant-doc-secret"));
 }
 
+#[cfg(target_os = "linux")]
 #[tokio::test]
 async fn sandbox_bwrap_and_landlock_enforcement() {
+    use ac_core::adapter::pty::{GenericPtyAdapter, PtyConfig};
     let iso = IsolatedEnv::new();
     let ws = iso.tmp.path().join("ws");
     let outside = iso.tmp.path().join("outside");
@@ -564,6 +649,7 @@ echo "PTY_ENFORCED_{expected_env}"
     }
 }
 
+#[cfg(target_os = "linux")]
 #[tokio::test]
 async fn sandbox_worktree_git_and_workspace_none() {
     let iso = IsolatedEnv::new();
@@ -636,6 +722,22 @@ printf '{{"type":"output","text":"NONE_WS_OK"}}\n'
         fs::canonicalize(&expected_tmp).unwrap().display()
     )));
     assert!(!iso.home.join("escape_home.txt").exists());
+}
+
+#[cfg(not(target_os = "linux"))]
+#[test]
+fn sandbox_strict_rejected_on_non_linux_and_capabilities_detected() {
+    let caps = SandboxCapabilities::detect();
+    assert_eq!(caps.platform, std::env::consts::OS);
+    assert!(caps.bwrap_path.is_none());
+    assert!(caps.landlock_abi.is_none());
+    let strict_policy = SandboxPolicy {
+        enabled: true,
+        backend: SandboxBackend::Auto,
+        strict: true,
+        ..Default::default()
+    };
+    assert!(ac_core::sandbox::validate_policy_for_launch(&strict_policy, true).is_err());
 }
 
 #[test]

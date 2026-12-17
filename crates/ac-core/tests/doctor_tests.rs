@@ -454,22 +454,27 @@ async fn test_doctor_daemon_probe_against_live_ipc_and_error_response() {
     let err_sock = tmp.path().join("doctor_err.sock");
     let mut err_listener = IpcListener::bind(&err_sock).unwrap();
     tokio::spawn(async move {
-        if let Ok(stream) = err_listener.accept().await {
+        while let Ok(stream) = err_listener.accept().await {
             let (r, mut w) = split_stream(stream);
             let mut lines = BufReader::new(r).lines();
-            if let Ok(Some(req_line)) = lines.next_line().await {
-                let req_val: serde_json::Value = serde_json::from_str(&req_line).unwrap();
-                assert_eq!(req_val["v"], 1);
-                assert_eq!(req_val["cmd"], "daemon.status");
-                let err_resp = serde_json::json!({
-                    "v": 1,
-                    "id": req_val["id"],
-                    "ok": false,
-                    "error": { "code": "InternalError", "message": "simulated failure" }
-                });
-                let _ = w.write_all(format!("{}\n", err_resp).as_bytes()).await;
-                let _ = w.flush().await;
-            }
+            let Some(req_line) = lines.next_line().await.ok().flatten() else {
+                // Ignore empty probe connections (e.g. ipc_endpoint_probe_exists on Windows).
+                continue;
+            };
+            let req_val: serde_json::Value = serde_json::from_str(&req_line).unwrap();
+            assert_eq!(req_val["v"], 1);
+            assert_eq!(req_val["cmd"], "daemon.status");
+            let err_resp = serde_json::json!({
+                "v": 1,
+                "id": req_val["id"],
+                "ok": false,
+                "error": { "code": "InternalError", "message": "simulated failure" }
+            });
+            let _ = w.write_all(format!("{}\n", err_resp).as_bytes()).await;
+            let _ = w.flush().await;
+            // Hold pipe server handle until client finishes reading the reply.
+            let _ = lines.next_line().await;
+            break;
         }
     });
     tokio::time::sleep(Duration::from_millis(30)).await;
