@@ -47,6 +47,7 @@ struct Env {
     tmp: TempDir,
 }
 
+#[cfg(not(windows))]
 const FAKE_AGY: &str = r#"#!/bin/sh
 tok="$HOME/.gemini/antigravity-cli/antigravity-oauth-token"
 marker=$(grep -o 'MARK_[A-Z]*' "$tok" 2>/dev/null | head -1)
