@@ -54,6 +54,11 @@ printf 'HOME=%s MARK=%s ARGC=%s GEMINI=%s ACCT=%s AGY_ACCT=%s DBUS=%s ARGS=%s PW
 exec sleep 30
 "#;
 
+#[cfg(windows)]
+const FAKE_AGY_CMD: &str = "@echo off\r\n\
+set \"AC_FAKE_ARGS=%*\"\r\n\
+powershell -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command \"$tok = Join-Path $env:HOME '.gemini\\antigravity-cli\\antigravity-oauth-token'; $marker = 'NONE'; if (Test-Path $tok) { $m = [regex]::Match((Get-Content -Raw $tok), 'MARK_[A-Z]+'); if ($m.Success) { $marker = $m.Value } }; $raw = [string]$env:AC_FAKE_ARGS; $parts = @(); if ($raw) { $parts = [regex]::Matches($raw, '\\\"([^\\\"]*)\\\"|(\\S+)') | ForEach-Object { if ($_.Groups[1].Success) { $_.Groups[1].Value } else { $_.Groups[2].Value } } }; $argsStr = if ($parts.Count -gt 0) { ($parts -join ',') + ',' } else { '' }; $gem = if ($env:GEMINI_API_KEY) { $env:GEMINI_API_KEY } else { 'unset' }; $db = if ($env:DBUS_SESSION_BUS_ADDRESS) { $env:DBUS_SESSION_BUS_ADDRESS } else { 'unset' }; $pwdPath = [System.IO.Path]::GetFullPath($PWD.Path); $line = ('HOME={0} MARK={1} ARGC={2} GEMINI={3} ACCT={4} AGY_ACCT={5} DBUS={6} ARGS={7} PWD={8}' -f $env:HOME, $marker, $parts.Count, $gem, $env:AGENTCONTROL_ACCOUNT_ID, $env:ANTIGRAVITY_ACCOUNT_ID, $db, $argsStr, $pwdPath); [System.IO.File]::AppendAllText($env:AC_TEST_LOG, $line + [Environment]::NewLine); Start-Sleep -Seconds 30\"\r\n";
+
 impl Env {
     fn new() -> Self {
         let guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
@@ -71,13 +76,23 @@ impl Env {
         std::fs::write(home.join(".ssh/id_test"), "keep-me").unwrap();
         std::fs::write(home.join(".gitconfig"), "[user]\n").unwrap();
 
-        let bin = tmp.path().join("fake-agy");
-        std::fs::write(&bin, FAKE_AGY).unwrap();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
-        }
+        #[cfg(windows)]
+        let bin = {
+            let b = tmp.path().join("fake-agy.cmd");
+            std::fs::write(&b, FAKE_AGY_CMD).unwrap();
+            b
+        };
+        #[cfg(not(windows))]
+        let bin = {
+            let b = tmp.path().join("fake-agy");
+            std::fs::write(&b, FAKE_AGY).unwrap();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                std::fs::set_permissions(&b, std::fs::Permissions::from_mode(0o755)).unwrap();
+            }
+            b
+        };
         std::env::set_var("HOME", &home);
         std::env::set_var("XDG_CONFIG_HOME", tmp.path().join("config"));
         std::env::set_var("ANTIGRAVITY_BIN", &bin);
@@ -95,7 +110,8 @@ impl Env {
     }
 
     async fn wait_for_lines(&self, n: usize) -> Vec<String> {
-        for _ in 0..100 {
+        let attempts = if cfg!(windows) { 200 } else { 100 };
+        for _ in 0..attempts {
             let l = self.log_lines();
             if l.len() >= n {
                 return l;
@@ -1458,11 +1474,13 @@ async fn launch_options_travel_through_the_daemon_to_agy_and_are_validated() {
         raw.contains("ARGS=--mode=accept-edits,--model,gemini-3.8-flash-low, "),
         "{raw}"
     );
-    assert!(
-        raw.ends_with(&format!(
-            "PWD={}",
-            std::fs::canonicalize(&work).unwrap().display()
-        )),
+    let logged_pwd = raw
+        .split("PWD=")
+        .nth(1)
+        .expect("log line must end with PWD=<path>");
+    assert_eq!(
+        std::fs::canonicalize(logged_pwd).unwrap(),
+        std::fs::canonicalize(&work).unwrap(),
         "{raw}"
     );
     assert_eq!(line["MARK"], "MARK_A");

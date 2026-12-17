@@ -664,8 +664,10 @@ fn agy_sandbox_flag_decoupled_and_capabilities_detected() {
 #[tokio::test]
 async fn sandbox_symlinked_program_and_helper_discovery_and_daemon_status() {
     let mut iso = IsolatedEnv::new();
-    // Clear AGENTCONTROLD_BIN to verify resolve_agentcontrold_bin finds the sibling
-    // binary in target/debug and never returns the libtest runner.
+    // Ensure Cargo builds the sibling `agentcontrold` binary while clearing
+    // AGENTCONTROLD_BIN to verify resolve_agentcontrold_bin discovers it in
+    // target/debug and never returns the test runner binary.
+    let _ = env!("CARGO_BIN_EXE_agentcontrold");
     iso._env.remove("AGENTCONTROLD_BIN");
     let helper = resolve_agentcontrold_bin().expect("agentcontrold should be discoverable");
     assert_eq!(

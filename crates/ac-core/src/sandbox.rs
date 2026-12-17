@@ -1074,16 +1074,10 @@ pub fn resolve_agentcontrold_bin() -> Option<PathBuf> {
     let bin_name = format!("agentcontrold{}", std::env::consts::EXE_SUFFIX);
     if let Ok(cur) = std::env::current_exe() {
         if let Some(parent) = cur.parent() {
-            let sibling = parent.join(&bin_name);
-            if is_valid_helper(&sibling) {
-                return Some(sibling);
-            }
-            if parent.file_name().and_then(|n| n.to_str()) == Some("deps") {
-                if let Some(target_dir) = parent.parent() {
-                    let target_bin = target_dir.join(&bin_name);
-                    if is_valid_helper(&target_bin) {
-                        return Some(target_bin);
-                    }
+            for dir in parent.ancestors().take(6) {
+                let candidate = dir.join(&bin_name);
+                if is_valid_helper(&candidate) {
+                    return Some(candidate);
                 }
             }
         }
@@ -1287,8 +1281,28 @@ pub fn prepare_pty_command(
     let selected = select_backend(policy, true)?;
     match selected {
         SelectedBackend::Off => {
-            let mut cmd = portable_pty::CommandBuilder::new(program);
-            cmd.args(args);
+            #[cfg(windows)]
+            let mut cmd = {
+                let lower = program.to_ascii_lowercase();
+                if lower.ends_with(".cmd") || lower.ends_with(".bat") {
+                    let mut c = portable_pty::CommandBuilder::new("cmd.exe");
+                    c.arg("/d");
+                    c.arg("/c");
+                    c.arg(program);
+                    c.args(args);
+                    c
+                } else {
+                    let mut c = portable_pty::CommandBuilder::new(program);
+                    c.args(args);
+                    c
+                }
+            };
+            #[cfg(not(windows))]
+            let mut cmd = {
+                let mut c = portable_pty::CommandBuilder::new(program);
+                c.args(args);
+                c
+            };
             if let Some(ref ws) = ctx.workspace_path {
                 cmd.cwd(ws);
             }
