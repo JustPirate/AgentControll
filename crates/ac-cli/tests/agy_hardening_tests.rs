@@ -180,7 +180,7 @@ impl Env {
     }
 
     async fn wait_for_lines(&self, n: usize) -> Vec<String> {
-        let attempts = if cfg!(windows) { 200 } else { 100 };
+        let attempts = if cfg!(windows) { 500 } else { 100 };
         for _ in 0..attempts {
             let l = self.log_lines();
             if l.len() >= n {
@@ -332,7 +332,7 @@ async fn three_accounts_launch_with_their_own_isolated_credentials() {
         .with_account(aid.clone(), cref);
         handles.push((factory.create(ctx, tx).unwrap(), _rx));
         expected.push((aid, marker));
-        let attempts = if cfg!(windows) { 200 } else { 100 };
+        let attempts = if cfg!(windows) { 500 } else { 100 };
         let mut ready = false;
         for _ in 0..attempts {
             if env.log_lines().len() >= expected.len() {

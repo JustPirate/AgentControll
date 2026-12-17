@@ -443,6 +443,8 @@ impl GenericPtyAdapter {
         let mut reader = reader;
         let dropped_chunks = Arc::new(AtomicU64::new(0));
         let dropped_for_guard = dropped_chunks.clone();
+        #[cfg(windows)]
+        let writer_dsr = writer.clone();
 
         let reader_thread = std::thread::spawn(move || {
             // Emitted initially on successful launch
@@ -458,6 +460,8 @@ impl GenericPtyAdapter {
             let mut total_bytes: u64 = 0;
             let mut total_chunks: u64 = 0;
             let mut last_report = std::time::Instant::now();
+            #[cfg(windows)]
+            let mut conpty_dsr_replied = false;
 
             debug!("PTY reader thread started (pid={:?})", child_pid);
 
@@ -498,6 +502,11 @@ impl GenericPtyAdapter {
                                 "PTY stdout (pid={:?}): child sent terminal queries {:?}",
                                 child_pid, queries
                             );
+                        }
+                        #[cfg(windows)]
+                        if !conpty_dsr_replied && buf[..n].windows(4).any(|w| w == b"\x1b[6n") {
+                            conpty_dsr_replied = true;
+                            write_pty(&writer_dsr, b"\x1b[1;1R", child_pid);
                         }
                         let chunk = decode_utf8_stream(&mut utf8_carry, &buf[..n]);
                         if chunk.is_empty() {
